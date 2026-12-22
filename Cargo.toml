@@ -1,0 +1,50 @@
+[package]
+name = "shirusu"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, modern text editor inspired by Notepad++, themed by matugen"
+license = "MIT"
+repository = "https://github.com/MezaCode/shirusu"
+readme = "README.md"
+
+[dependencies]
+chardetng = "1"
+dirs = "6"
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "system_fonts"] }
+egui-phosphor = "0.15"
+egui_extras = { version = "0.38", default-features = false, features = ["image", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+encoding_rs = "0.8.44"
+libc = "0.2"
+onig_sys = "69.9"
+regex = "1"
+rfd = "0.18"
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-onig"] }
+two-face = "0.5"
+unicode-width = "0.2"
+emojis = "0.9.1"
+resvg = "0.51.0"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+flate2 = "1.1.11"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe", "snapshot", "wgpu"] }
