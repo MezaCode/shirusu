@@ -30,6 +30,14 @@ const MAX_LINE_TIME: Duration = Duration::from_millis(150);
 /// The same for all lines that have to be parsed for one frame.
 const MAX_JUMP_TIME: Duration = Duration::from_millis(600);
 
+/// Processor time of this thread: a pause of the computer does not count.
+fn busy() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: fills in the struct.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// Make the regex engine give up early on patterns that explode. Ordinary
 /// code stays far below this.
 fn limit_regex_engine() {
@@ -95,8 +103,13 @@ pub fn detect(path: Option<&std::path::Path>, first_line: &str) -> Option<String
     let s = get()?;
     let by_path = path.and_then(|p| {
         let name = p.file_name()?.to_string_lossy().into_owned();
+        if let Some(n) = container_file(&name, first_line, &s.set) {
+            return s.set.find_syntax_by_name(n);
+        }
         // Whole file names first (Makefile, Dockerfile, .bashrc...), then extensions.
         s.set.find_syntax_by_extension(&name)
+            .filter(|s| s.name != "nginx" || is_nginx(p, first_line))
+            .or_else(|| other_name(p, &name, first_line, &s.set))
             .or_else(|| {
                 let ext = p.extension()?.to_string_lossy().into_owned();
                 s.set.find_syntax_by_extension(&ext).or_else(|| s.set.find_syntax_by_extension(&ext.to_lowercase()))
@@ -105,6 +118,73 @@ pub fn detect(path: Option<&std::path::Path>, first_line: &str) -> Option<String
     });
     let syn = by_path.or_else(|| s.set.find_syntax_by_first_line(first_line))?;
     if syn.name == "Plain Text" { None } else { Some(syn.name.clone()) }
+}
+
+/// `.conf` files are only nginx's if something says so.
+fn is_nginx(p: &std::path::Path, first_line: &str) -> bool {
+    p.to_string_lossy().to_lowercase().contains("nginx") || first_line.contains("nginx") || first_line.trim_end().ends_with('{')
+}
+
+/// Well-known names the grammars do not list.
+fn other_name<'a>(p: &std::path::Path, name: &str, first_line: &str, set: &'a SyntaxSet) -> Option<&'a SyntaxReference> {
+    let lower = name.to_lowercase();
+    let ext = lower.rsplit_once('.').map_or("", |(_, e)| e);
+    let want: &[&str] = match (lower.as_str(), ext) {
+        ("justfile" | ".justfile", _) | (_, "just") => &["Just", "Makefile"],
+        ("config" | "known_config", "") if p.parent().is_some_and(|d| d.ends_with(".ssh")) => &["SSH Config"],
+        (_, "jsonc" | "json5" | "code-workspace") => &["JSON"],
+        (_, "conf") if !is_nginx(p, first_line) => &["INI"],
+        _ => return None,
+    };
+    want.iter().find_map(|n| set.find_syntax_by_name(n))
+}
+
+/// Also colours the shell commands in `RUN`, unlike the plain one.
+const DOCKERFILE: &str = "Dockerfile (with bash)";
+
+/// `# syntax=docker/dockerfile:1` can only be a Dockerfile.
+fn is_docker_directive(line: &str) -> bool {
+    let l: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    l.strip_prefix("#syntax=").is_some_and(|l| l.contains("docker/dockerfile"))
+}
+
+/// Docker and Podman files, which the grammars mostly do not know by name.
+fn container_file(name: &str, first_line: &str, set: &SyntaxSet) -> Option<&'static str> {
+    if is_docker_directive(first_line) {
+        return Some(DOCKERFILE);
+    }
+    let lower = name.to_lowercase();
+    let ext = lower.rsplit_once('.').map_or("", |(_, e)| e);
+    if matches!(ext, "dockerignore" | "containerignore") {
+        return Some("Git Ignore");
+    }
+    if matches!(lower.as_str(), "containers.conf" | "registries.conf" | "storage.conf") {
+        return Some("TOML");
+    }
+    if matches!(ext, "dockerfile" | "containerfile") {
+        return Some(DOCKERFILE);
+    }
+    if let Some(rest) = lower.strip_prefix("dockerfile").or_else(|| lower.strip_prefix("containerfile")) {
+        // `Dockerfile.go` builds a Go program, but `dockerfile.go` is one.
+        let known = !ext.is_empty() && set.find_syntax_by_extension(ext).is_some();
+        let variant = match rest.chars().next() {
+            None => true,
+            Some('.') => !known || name.starts_with(['D', 'C']) && !matches!(ext, "md" | "markdown" | "html" | "txt"),
+            Some('-' | '_') => !known,
+            _ => false,
+        };
+        if variant {
+            return Some(DOCKERFILE);
+        }
+    }
+    // Podman's systemd units (Quadlet). `.pod` is also Perl documentation and
+    // `.build` a NAnt project, so those need to look like a unit.
+    let unit = first_line.trim_start().starts_with(['[', '#', ';']);
+    match ext {
+        "container" | "volume" | "network" | "kube" | "image" => Some("INI"),
+        "pod" | "build" if unit => Some("INI"),
+        _ => None,
+    }
 }
 
 /// File types Notepad++ knows that the grammars do not list.
@@ -134,7 +214,8 @@ pub fn by_token(token: &str) -> Option<String> {
         "jsonc" | "json5" => "json",
         "js" | "mjs" | "node" => "javascript",
         "c++" => "cpp",
-        "docker" => "dockerfile",
+        "docker" | "dockerfile" | "containerfile" => return Some(get()?.set.find_syntax_by_name(DOCKERFILE)?.name.clone()),
+        "compose" | "docker-compose" => "yaml",
         "golang" => "go",
         "text" | "txt" | "plain" | "plaintext" | "none" | "output" => return None,
         t => t,
@@ -259,11 +340,11 @@ impl DocHighlight {
             if out.iter().any(Option::is_none) {
                 let Some(mut st) = self.initial_state() else { return (out, false) };
                 let mut line_buf = String::new();
-                let began = Instant::now();
+                let began = busy();
                 for l in first.saturating_sub(APPROX_LEAD)..last {
-                    let t0 = Instant::now();
+                    let t0 = busy();
                     let spans = parse_line(rope, l, &mut st, &highlighter, &s.set, &mut line_buf);
-                    if t0.elapsed() > MAX_LINE_TIME || began.elapsed() > MAX_JUMP_TIME {
+                    if busy() - t0 > MAX_LINE_TIME || busy() - began > MAX_JUMP_TIME {
                         return self.give_up(n);
                     }
                     if l >= first {
@@ -285,9 +366,9 @@ impl DocHighlight {
             }
             let l = self.parsed_upto;
             let cur = self.cur.as_mut().unwrap();
-            let t0 = Instant::now();
+            let t0 = busy();
             let spans = parse_line(rope, l, cur, &highlighter, &s.set, &mut line_buf);
-            if t0.elapsed() > MAX_LINE_TIME {
+            if busy() - t0 > MAX_LINE_TIME {
                 return self.give_up(n);
             }
             if l >= first && l < last {
@@ -309,11 +390,11 @@ impl DocHighlight {
                 if let Some(cp) = self.checkpoints.get(k) {
                     let mut st = cp.clone();
                     let end = last.min(self.parsed_upto);
-                    let began = Instant::now();
+                    let began = busy();
                     for l in k * CHECKPOINT..end {
-                        let t0 = Instant::now();
+                        let t0 = busy();
                         let spans = parse_line(rope, l, &mut st, &highlighter, &s.set, &mut line_buf);
-                        if t0.elapsed() > MAX_LINE_TIME || began.elapsed() > MAX_JUMP_TIME {
+                        if busy() - t0 > MAX_LINE_TIME || busy() - began > MAX_JUMP_TIME {
                             return self.give_up(n);
                         }
                         if l >= first {
@@ -384,35 +465,50 @@ pub fn language_names() -> Vec<&'static str> {
 pub fn comment_tokens(syntax: Option<&str>) -> (Option<String>, Option<(String, String)>) {
     let Some(name) = syntax else { return (None, None) };
     let Some(syn) = syntax_by_name(name) else { return (None, None) };
-    let mut line = None;
-    let mut block = None;
-    // syntect exposes TM_COMMENT_START variables through metadata only when
-    // built with it, so fall back to a table keyed by grammar name.
-    let n = syn.name.as_str();
-    let lc = |x: &str| Some(x.to_string());
-    match n {
-        "Rust" | "C" | "C++" | "C#" | "Java" | "JavaScript" | "JavaScript (Babel)" | "TypeScript" | "TypeScriptReact"
-        | "Go" | "Swift" | "Kotlin" | "Scala" | "Dart" | "PHP" | "Objective-C" | "Objective-C++" | "D" | "Groovy"
-        | "JSON" | "Protocol Buffer" | "QML" | "Zig" | "GLSL" | "HLSL" | "Solidity" | "Verilog" | "SystemVerilog"
-        | "ActionScript" | "Less" | "SCSS" | "Sass" | "Typst" | "Jsonnet" | "Odin" | "V" | "Nim" => {
-            line = lc("//");
-            block = Some(("/*".into(), "*/".into()));
-        }
-        "CSS" => block = Some(("/*".into(), "*/".into())),
-        "HTML" | "XML" | "SVG" | "Markdown" | "MultiMarkdown" | "Vue Component" | "Svelte" => {
-            block = Some(("<!--".into(), "-->".into()))
-        }
-        "SQL" | "Lua" | "Haskell" | "Ada" | "VHDL" | "Elm" | "PureScript" => line = lc("--"),
-        "Lisp" | "Clojure" | "Scheme" | "Racket" | "Assembly (x86_64)" | "ARM Assembly" | "INI" | "AutoHotkey"
-        | "NSIS" | "Emacs Lisp" | "Fennel" => line = lc(";"),
-        "Batch File" => line = lc("REM "),
-        "VBScript" | "Visual Basic" => line = lc("'"),
-        "LaTeX" | "TeX" | "Erlang" | "MATLAB" | "PostScript" | "BibTeX" => line = lc("%"),
-        "Fortran (Modern)" => line = lc("!"),
-        "Vim Script" | "VimL" => line = lc("\""),
-        "OCaml" | "F#" | "Pascal" => block = Some(("(*".into(), "*)".into())),
-        _ => line = lc("#"),
-    }
+    // The grammars do not say, so this is a table keyed by their names.
+    let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+    let (line, block) = match syn.name.as_str() {
+        "Rust" | "C" | "C++" | "C#" | "Java" | "JavaScript" | "JavaScript (Babel)" | "JavaScript (Rails)" | "TypeScript"
+        | "TypeScriptReact" | "Go" | "Swift" | "Kotlin" | "Scala" | "Dart" | "PHP" | "Objective-C" | "Objective-C++" | "D"
+        | "Groovy" | "JSON" | "Protocol Buffer" | "QML" | "GLSL" | "WGSL" | "Solidity" | "Verilog" | "SystemVerilog"
+        | "ActionScript" | "Less" | "SCSS" | "Sass" | "Stylus" | "Typst" | "jsonnet" | "Odin" | "CMake C Header"
+        | "CMake C++ Header" | "Graphviz (DOT)" => ("//", pair("/*", "*/")),
+        "Zig" | "Gomod" | "CUE" | "AsciiDoc (Asciidoctor)" => ("//", None),
+        "F#" => ("//", pair("(*", "*)")),
+        "Pascal" => ("//", pair("{", "}")),
+        "CSS" => ("", pair("/*", "*/")),
+        "HTML" | "XML" | "Markdown" | "MultiMarkdown" | "Vue Component" | "Svelte" | "MediaWiki" | "NAnt Build File" | "Textile"
+        | "HTML (ASP)" | "HTML (EEx)" | "HTML (Erlang)" | "HTML (Rails)" | "HTML (Tcl)" => ("", pair("<!--", "-->")),
+        "HTML (Jinja2)" | "HTML (Twig)" | "Jinja2" => ("", pair("{#", "#}")),
+        "Java Server Page (JSP)" => ("", pair("<%--", "--%>")),
+        "CFML" => ("", pair("<!---", "--->")),
+        "OCaml" | "OCamllex" | "OCamlyacc" | "camlp4" | "SML" => ("", pair("(*", "*)")),
+        "SQL" | "SQL (Rails)" => ("--", pair("/*", "*/")),
+        "Lua" | "Ada" | "VHDL" | "Cabal" => ("--", None),
+        "Haskell" | "Elm" | "PureScript" | "Idris" => ("--", pair("{-", "-}")),
+        "Lean 4" => ("--", pair("/-", "-/")),
+        "AppleScript" => ("--", pair("(*", "*)")),
+        "Lisp" | "Clojure" | "Racket" | "x86_64 Assembly" | "INI" | "NSIS" | "LLVM" => (";", None),
+        "ARM Assembly" => ("@", None),
+        "Batch File" => ("REM ", None),
+        "ASP" => ("'", None),
+        "LaTeX" | "TeX" | "Erlang" | "MATLAB" | "BibTeX" | "Literate Haskell" | "Rd (R Documentation)" => ("%", None),
+        "Fortran (Modern)" | "Fortran (Fixed Form)" | "Fortran Namelist" => ("!", None),
+        "COBOL" | "ACUCOBOL" | "OpenCOBOL" => ("*>", None),
+        "jcl" => ("//*", None),
+        "VimL" => ("\"", None),
+        "Groff/troff" => (".\\\"", None),
+        "reStructuredText" => (".. ", None),
+        "Ruby Haml" => ("-#", None),
+        "Ruby Slim" => ("/", None),
+        // These have no comments: a sign would only damage them.
+        "Plain Text" | "Separated Values" | "Comma Separated Values" | "Tab Separated Values" | "Pipe Separated Values"
+        | "Semi-Colon Separated Values" | "Command Help" | "CpuInfo" | "MemInfo" | "Email" | "Git Link" | "Git Log" | "Gosum"
+        | "group" | "passwd" | "Highlight non-printables" | "LaTeX Log" | "log" | "syslog" | "Strace" | "Manpage" | "Private Key"
+        | "Todo.txt" | "Unit Test Report" | "VimHelp" | "dir" | "Diff" | "Regular Expression" => ("", None),
+        _ => ("#", None),
+    };
+    let line = (!line.is_empty()).then(|| line.to_string());
     (line, block)
 }
 
@@ -437,7 +533,27 @@ mod tests {
         assert_eq!(d("README.md", "").as_deref(), Some("Markdown"));
         assert_eq!(d("x.json", "").as_deref(), Some("JSON"));
         assert_eq!(d("Makefile", "").as_deref(), Some("Makefile"));
-        assert_eq!(d("Dockerfile", "").as_deref(), Some("Dockerfile"));
+        for n in [
+            "Dockerfile", "dockerfile", "Dockerfile.dev", "Dockerfile.go", "Dockerfile-alpine", "dockerfile.prod", "app.Dockerfile",
+            "Containerfile", "Containerfile.prod", "app.containerfile",
+        ] {
+            assert_eq!(d(n, "").as_deref(), Some(DOCKERFILE), "{n}");
+        }
+        assert_eq!(d("build", "# syntax=docker/dockerfile:1").as_deref(), Some(DOCKERFILE));
+        assert_eq!(by_token("containerfile").as_deref(), Some(DOCKERFILE));
+        assert_eq!(d("dockerfile.go", "").as_deref(), Some("Go"));
+        assert_eq!(d("dockerfile-parser.js", "").as_deref(), d("a.js", "").as_deref());
+        assert_eq!(d("Dockerfile.md", "").as_deref(), Some("Markdown"));
+        for n in [".dockerignore", ".containerignore", "Dockerfile.dockerignore"] {
+            assert_eq!(d(n, "").as_deref(), Some("Git Ignore"), "{n}");
+        }
+        for n in ["web.container", "data.volume", "lan.network", "app.kube", "app.image"] {
+            assert_eq!(d(n, "").as_deref(), Some("INI"), "{n}");
+        }
+        assert_eq!(d("app.pod", "[Pod]").as_deref(), Some("INI"));
+        assert_eq!(d("perl.pod", "=head1 NAME").as_deref(), Some("Perl"));
+        assert_eq!(d("containers.conf", "").as_deref(), Some("TOML"));
+        assert_eq!(d("compose.yaml", "").as_deref(), Some("YAML"));
         assert_eq!(d("script", "#!/usr/bin/env python3").as_deref(), Some("Python"));
         assert_eq!(d("run", "#!/bin/bash").as_deref(), Some("Bourne Again Shell (bash)"));
         assert_eq!(d("c.yaml", "").as_deref(), Some("YAML"));
@@ -492,6 +608,10 @@ mod slow_tests {
             ("CoffeeScript", "a::".repeat(2600)),
             ("JavaScript", "(".repeat(8000)),
             ("Ruby", "a ".repeat(4000)),
+            (DOCKERFILE, format!("RUN {}", "$(".repeat(4000))),
+            (DOCKERFILE, format!("RUN {}", "a=b ".repeat(2000))),
+            ("Git Ignore", "*[".repeat(4000)),
+            ("TOML", "[".repeat(8000)),
         ];
         for (lang, line) in cases {
             if get().unwrap().set.find_syntax_by_name(lang).is_none() {

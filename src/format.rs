@@ -333,6 +333,15 @@ pub fn run_bytes(ext: &External, input: &[u8], limit: Duration) -> Result<Vec<u8
 
 // ====================================================================== built-in choice
 
+/// Whose rules for quotes and comments.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Quotes {
+    Python,
+    Scala,
+    Swift,
+    Groovy,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Builtin {
     Json,
@@ -340,7 +349,12 @@ pub enum Builtin {
     Css { slash_comments: bool },
     Brace(BraceCfg),
     Lua,
-    Whitespace { trim_trailing: bool },
+    /// `strings`: quotes and heredocs may hold several lines of data, which
+    /// are left alone.
+    /// `other`: see `other_strings`.
+    Whitespace { trim_trailing: bool, strings: bool, other: Option<(&'static str, &'static str)> },
+    /// The same, for languages with triple-quoted strings.
+    Triple(Quotes),
     /// Only the end of the file: blank lines and spaces can be content.
     FinalNewline,
     Untouched,
@@ -353,7 +367,7 @@ impl Builtin {
             Builtin::Xml => "built-in XML formatter",
             Builtin::Css { .. } => "built-in CSS formatter",
             Builtin::Brace(_) | Builtin::Lua => "built-in re-indenter",
-            Builtin::Whitespace { .. } | Builtin::FinalNewline => "whitespace clean-up",
+            Builtin::Whitespace { .. } | Builtin::Triple(_) | Builtin::FinalNewline => "whitespace clean-up",
             Builtin::Untouched => "nothing",
         }
     }
@@ -364,7 +378,7 @@ impl Builtin {
 /// string, so they need a real formatter and only get a clean-up otherwise.
 pub fn builtin_for(lang: Option<&str>) -> Builtin {
     use Builtin::*;
-    let Some(l) = lang else { return Whitespace { trim_trailing: true } };
+    let Some(l) = lang else { return Whitespace { trim_trailing: true, strings: false, other: None } };
     let brace = |lex: Lex, case: CaseStyle| Brace(BraceCfg { lex, preproc: false, case, brackets: "{([" });
     match l {
         "JSON" => Json,
@@ -383,10 +397,18 @@ pub fn builtin_for(lang: Option<&str>) -> Builtin {
         // Heredocs, POD and quote operators.
         "Perl" => Untouched,
         "YAML" => FinalNewline,
-        "Markdown" | "MultiMarkdown" => Whitespace { trim_trailing: false },
+        "Python" => Triple(Quotes::Python),
+        "Scala" => Triple(Quotes::Scala),
+        "Swift" => Triple(Quotes::Swift),
+        "Groovy" => Triple(Quotes::Groovy),
+        "Markdown" | "MultiMarkdown" => Whitespace { trim_trailing: false, strings: false, other: None },
+        // Prose with apostrophes, or strings that end with the line (longer
+        // ones have triple quotes).
+        "HTML" | "Less" | "LaTeX" | "TeX" | "BibTeX" | "reStructuredText" | "AsciiDoc (Asciidoctor)"
+        | "INI" | "Git Ignore" | "Batch File" => Whitespace { trim_trailing: true, strings: false, other: None },
         "Diff" | "Private Key" | "Authorized Keys" | "Known Hosts" | "Comma Separated Values" | "Tab Separated Values"
         | "Pipe Separated Values" | "Semi-Colon Separated Values" | "Separated Values" | "Email" => Untouched,
-        _ => Whitespace { trim_trailing: true },
+        _ => Whitespace { trim_trailing: true, strings: true, other: other_strings(l) },
     }
 }
 
@@ -413,7 +435,21 @@ pub fn run_builtin(kind: Builtin, text: &str, unit: &str) -> Result<String, Stri
         }
         Builtin::Lua if has_open_text(&LUA_LEX, text) => Err(SPECIAL.into()),
         Builtin::Lua => Ok(lua(text, unit)),
-        Builtin::Whitespace { trim_trailing } => Ok(whitespace(text, trim_trailing)),
+        Builtin::Whitespace { trim_trailing, strings, other } => {
+            Ok(clean(text, trim_trailing, strings, other, if trim_trailing { fences } else { code_blocks }))
+        }
+        Builtin::Triple(q) => Ok(clean(
+            text,
+            true,
+            false,
+            None,
+            match q {
+                Quotes::Python => |i, l| triple_quotes(i, l, Quotes::Python),
+                Quotes::Scala => |i, l| triple_quotes(i, l, Quotes::Scala),
+                Quotes::Swift => |i, l| triple_quotes(i, l, Quotes::Swift),
+                Quotes::Groovy => |i, l| triple_quotes(i, l, Quotes::Groovy),
+            },
+        )),
         Builtin::FinalNewline => Ok(format!("{}\n", text.trim_end_matches('\n'))),
         Builtin::Untouched => Err("This kind of file has no safe way to be beautified".into()),
     }?;
@@ -430,39 +466,45 @@ const SPECIAL: &str = "This file has multi-line or raw strings that cannot be be
 /// for certain. Re-indenting those would change the program's data, which
 /// `same_content` cannot see. Refuses rather too much than too little.
 fn has_open_text(lex: &Lex, text: &str) -> bool {
+    let (unsure, st) = follow(lex, text, St::Code);
+    // Something was never closed: the text was not understood.
+    unsure || (lex.rust || *lex == GO_LEX) && st != St::Code
+}
+
+/// Whether the lexer cannot follow the text for certain, and where it is after
+/// it if it was at `st` before.
+fn follow(lex: &Lex, text: &str, mut st: St) -> (bool, St) {
     // Rust and Go have simple rules, and their strings are followed exactly.
     let exact = lex.rust || *lex == GO_LEX;
-    let mut st = St::Code;
     for l in text.lines() {
         let start = st.clone();
         let masked = mask_line(lex, &mut st, l);
         if lex.rust && (matches!(start, St::Comment(_)) && l.contains("/*") || l.matches("/*").count() > 1) {
-            return true; // Comments inside comments.
+            return (true, st); // Comments inside comments.
         }
         if exact {
             continue;
         }
         let odd = |s: &str| l.matches(s).count() % 2 == 1;
         if odd("\"\"\"") || l.contains("\"\"\"\"") || lex.triple && odd("'''") {
-            return true;
+            return (true, st);
         }
         if lex.regex {
             // Templates over several lines, or inside one another.
             let nested = l.contains('`') && l.match_indices("${").any(|(p, _)| !is_plain_insert(&l[p + 2..]));
             if odd("`") || nested || matches!(st, St::Str { ref end, .. } if end == "`") {
-                return true;
+                return (true, st);
             }
         }
         let end = l.trim_end();
         if end.ends_with("\\z") || end.ends_with('\\') && masked.contains('\'') || lex.regex && masked.contains("='") {
-            return true;
+            return (true, st);
         }
         if start == St::Code && ends_in_string(lex, l) {
-            return true;
+            return (true, st);
         }
     }
-    // Something was never closed: the text was not understood.
-    exact && st != St::Code
+    (false, st)
 }
 
 /// What follows a `${` ends on this line and has no template of its own.
@@ -531,47 +573,128 @@ fn has_special_strings(text: &str) -> bool {
 }
 
 /// Spaces that are layout. Others, such as no-break spaces, are text.
+/// A page break is text as well.
 fn ws(c: char) -> bool {
-    c.is_ascii_whitespace()
+    c.is_ascii_whitespace() && c != '\u{c}'
 }
 
 /// Format some lines of a file as a piece of their own, keeping the
 /// indentation they have in common.
+#[cfg(test)]
 pub fn run_fragment(kind: Builtin, text: &str, unit: &str) -> Result<String, String> {
-    let strip = |s: String| s.strip_suffix('\n').map(str::to_string).unwrap_or(s);
-    if matches!(kind, Builtin::Whitespace { .. } | Builtin::FinalNewline | Builtin::Untouched) {
-        // Indentation may mean something here: no line is moved.
-        return run_builtin(kind, text, unit).map(strip);
+    run_selection(kind, "", text, false, unit)
+}
+
+/// Format the lines `text` of a file, which has `before` above them, keeping
+/// the indentation they have in common. `last`: there is only space below.
+pub fn run_selection(kind: Builtin, before: &str, text: &str, last: bool, unit: &str) -> Result<String, String> {
+    if matches!(kind, Builtin::Whitespace { .. } | Builtin::Triple(_)) {
+        // Indentation may mean something here: no line is moved. With other
+        // lines around it, empty ones at the ends are treated like the rest.
+        let first = before.trim_matches(ws).is_empty();
+        let head = if first { "" } else { "x\n" };
+        let tail = if last { "" } else { "\nx" };
+        let out = run_builtin(kind, &format!("{head}{text}{tail}"), unit)?;
+        let out = out.strip_suffix('\n').unwrap_or(&out);
+        if out == "x" && !(head.is_empty() && tail.is_empty()) {
+            return Ok(String::new()); // Only empty lines, at the top or the end of the file.
+        }
+        let out = out.strip_prefix(head).unwrap_or(out);
+        return Ok(out.strip_suffix(tail).unwrap_or(out).to_string());
     }
-    let mut base: Option<&str> = None;
+    if matches!(kind, Builtin::FinalNewline | Builtin::Untouched) {
+        return if last || kind == Builtin::Untouched { run_builtin(kind, text, unit).map(|s| s.strip_suffix('\n').map(str::to_string).unwrap_or(s)) } else { Ok(text.to_string()) };
+    }
+    // Empty lines at the ends separate these lines from what is around them.
+    let blank = |l: &&str| l.trim_matches(ws).is_empty();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let most = if matches!(kind, Builtin::Brace(_)) { 1 } else { usize::MAX };
+    let head = lines.iter().take_while(|l| blank(l)).count();
+    if head == lines.len() {
+        return Ok("\n".repeat((head - 1).min(most)));
+    }
+    let tail = lines.iter().rev().take_while(|l| blank(l)).count();
+    let above = lines[..head].iter().fold(before.to_string(), |s, l| s + l + "\n");
+    let out = fragment(kind, &above, &lines[head..lines.len() - tail].join("\n"), unit)?;
+    let head = if before.trim_matches(ws).is_empty() { 0 } else { head.min(most) };
+    let tail = if last { 0 } else { tail.min(most) };
+    Ok(format!("{}{out}{}", "\n".repeat(head), "\n".repeat(tail)))
+}
+
+fn fragment(kind: Builtin, before: &str, text: &str, unit: &str) -> Result<String, String> {
     // C's `#` lines belong at the very left, whatever is around them.
     let preproc = matches!(kind, Builtin::Brace(c) if c.preproc);
-    for l in text.lines().filter(|l| !l.trim_matches(ws).is_empty() && !(preproc && l.starts_with('#'))) {
+    let lex = match kind {
+        Builtin::Brace(cfg) => Some(cfg.lex),
+        Builtin::Lua => Some(LUA_LEX),
+        _ => None,
+    };
+    // What is open above these lines, if that can be known for certain.
+    let special = |t: &str| lex == Some(C_LEX) && has_special_strings(t);
+    let above = lex.map(|l| follow(&l, before, St::Code)).filter(|a| !a.0 && !special(before)).map(|a| a.1);
+    let known = above.is_some();
+    let above = above.unwrap_or(St::Code);
+    let mut base: Option<&str> = None;
+    let mut st = above.clone();
+    for l in text.lines() {
+        // Lines within a comment or a string have a place of their own.
+        let inside = lex.is_some() && st != St::Code;
+        if let Some(lex) = &lex {
+            mask_line(lex, &mut st, l);
+        }
+        if inside || l.trim_matches(ws).is_empty() || preproc && l.starts_with('#') {
+            continue;
+        }
         let own = &l[..l.len() - l.trim_start_matches(ws).len()];
         let shared = base.map_or(own.len(), |b| b.bytes().zip(own.bytes()).take_while(|(a, b)| a == b).count());
         base = Some(own.get(..shared).unwrap_or(""));
     }
     let base = base.unwrap_or("");
-    if !base.is_empty() {
-        // These have lines that must stay where they are.
-        let fixed = match kind {
-            Builtin::Brace(cfg) => string_spans_lines(&cfg.lex, text),
-            Builtin::Lua => string_spans_lines(&LUA_LEX, text),
-            Builtin::Xml => has_fixed_lines(&parse_xml(text)?),
-            _ => false,
-        };
-        if fixed {
+    if let Some(lex) = lex {
+        let (unsure, end) = follow(&lex, text, above.clone());
+        let exact = lex.rust || lex == GO_LEX;
+        if unsure || exact && end != St::Code || special(text) || !base.is_empty() && string_spans_lines(&lex, text, above) {
             return Err(SPECIAL.into());
         }
+        let (all, from) = if known { (format!("{before}{text}"), before.matches('\n').count()) } else { (text.to_string(), 0) };
+        let lay = |base: &str, less: usize| match kind {
+            Builtin::Brace(cfg) => brace_part(&all, from, unit, &cfg, base, less, !known),
+            _ => lua_part(&all, from, unit, base, less),
+        };
+        let (_, least) = lay("", 0);
+        let (out, _) = lay(base, least);
+        let out = out.strip_suffix('\n').unwrap_or(&out).to_string();
+        return if same_content(kind, text, &out) { Ok(out) } else { Err(format!("Nothing was changed: the {} would have altered the content", kind.label())) };
+    }
+    if kind == Builtin::Xml && !base.is_empty() && has_fixed_lines(&parse_xml(text)?) {
+        return Err(SPECIAL.into());
     }
     let dedented = text.split('\n').map(|l| l.strip_prefix(base).unwrap_or(l.trim_start_matches(ws))).collect::<Vec<_>>().join("\n");
-    let out = strip(run_builtin(kind, &dedented, unit)?);
-    let put_back = |l: &str| if l.is_empty() || preproc && l.starts_with('#') { l.to_string() } else { format!("{base}{l}") };
-    Ok(out.split('\n').map(put_back).collect::<Vec<_>>().join("\n"))
+    // Rules that are closed here, but begin above.
+    let mut missing = 0;
+    if let Builtin::Css { slash_comments } = kind {
+        let mut depth = 0usize;
+        for t in css_shape(text, slash_comments).0 {
+            match t.as_str() {
+                "{" => depth += 1,
+                "}" if depth == 0 => missing += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        if missing > MAX_DEPTH {
+            return Err(TOO_DEEP.into());
+        }
+    }
+    let out = run_builtin(kind, &format!("{}{dedented}", "x {\n".repeat(missing)), unit)?;
+    let out: Vec<&str> = out.strip_suffix('\n').unwrap_or(&out).split('\n').skip(missing).collect();
+    let lead = |l: &str| l.len() - l.trim_start_matches(ws).len();
+    let less = if missing > 0 { out.iter().filter(|l| !l.is_empty()).map(|l| lead(l)).min().unwrap_or(0) } else { 0 };
+    let put_back = |l: &&str| if l.is_empty() { String::new() } else { format!("{base}{}", &l[less.min(lead(l))..]) };
+    Ok(out.iter().map(put_back).collect::<Vec<_>>().join("\n"))
 }
 
-fn string_spans_lines(lex: &Lex, text: &str) -> bool {
-    let mut st = St::Code;
+fn string_spans_lines(lex: &Lex, text: &str, mut st: St) -> bool {
     text.split('\n').any(|l| {
         mask_line(lex, &mut st, l);
         matches!(st, St::Str { .. })
@@ -591,7 +714,7 @@ fn has_fixed_lines(nodes: &[Node]) -> bool {
 fn same_content(kind: Builtin, a: &str, b: &str) -> bool {
     match kind {
         Builtin::Css { slash_comments } => css_shape(a, slash_comments) == css_shape(b, slash_comments),
-        _ => a.chars().filter(|c| !c.is_ascii_whitespace()).eq(b.chars().filter(|c| !c.is_ascii_whitespace())),
+        _ => a.chars().filter(|c| !ws(*c)).eq(b.chars().filter(|c| !ws(*c))),
     }
 }
 
@@ -726,26 +849,237 @@ fn map_unquoted(s: &str, f: impl Fn(&str) -> String) -> String {
 
 /// Trim line ends, collapse long runs of blank lines, end with one newline.
 /// Triple-quoted strings and fenced code blocks are left exactly as they are.
-pub fn whitespace(text: &str, trim_trailing: bool) -> String {
-    const FENCES: [&str; 4] = ["\"\"\"", "'''", "```", "~~~"];
+#[cfg(test)]
+pub fn whitespace(text: &str, trim_trailing: bool, strings: bool) -> String {
+    clean(text, trim_trailing, strings, None, if trim_trailing { fences } else { code_blocks })
+}
+
+/// Inside a fence or triple quote (or a `/*` comment): its sign and how many
+/// of them.
+type Inside = Option<(u8, usize)>;
+
+/// Where we are after a line, if we were `inside` before it.
+fn fences(mut inside: Inside, line: &str) -> Inside {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        let hit = b"\"'`~".contains(&b[i]) && b[i + 1] == b[i] && b[i + 2] == b[i];
+        if hit && inside.is_none_or(|(c, _)| c == b[i]) {
+            inside = if inside.is_some() { None } else { Some((b[i], 3)) };
+            i += 2;
+        }
+        i += 1;
+    }
+    inside
+}
+
+/// Markdown: only fences on a line of their own count, and a longer one may
+/// hold shorter ones.
+fn code_blocks(inside: Inside, line: &str) -> Inside {
+    let mut t = line.trim_start_matches([' ', '\t', '>']);
+    if inside.is_none() {
+        // Right behind a list mark.
+        let r = t.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['-', '*', '+', '.', ')']);
+        if r.len() < t.len() && r.starts_with([' ', '\t']) {
+            t = r.trim_start_matches([' ', '\t']);
+        }
+    }
+    let Some(&c) = t.as_bytes().first().filter(|c| b"`~".contains(c)) else { return inside };
+    let n = t.bytes().take_while(|x| *x == c).count();
+    match inside {
+        Some((q, m)) if q == c && n >= m && t[n..].trim_matches(ws).is_empty() => None,
+        None if n >= 3 && !(c == b'`' && t[n..].contains('`')) => Some((c, n)),
+        _ => inside,
+    }
+}
+
+/// Like `fences`, but not fooled by comments, `'\"\"\"'` and `\\\"\"\"`.
+fn triple_quotes(mut inside: Inside, line: &str, lang: Quotes) -> Inside {
+    /// Instead of 3: a string in which `\` is an ordinary char. Plus the number
+    /// of `#` that end it (Swift). For a comment, the number is its depth.
+    const RAW: usize = 4;
+    let comment: &[u8] = if lang == Quotes::Python { b"#" } else { b"//" };
+    let nests = matches!(lang, Quotes::Scala | Quotes::Swift);
+    let b = line.as_bytes();
+    let mut i = 0;
+    // The short string we are in.
+    let mut short = None;
+    while i < b.len() {
+        let c = b[i];
+        let rest = &b[i..];
+        let quote = c == b'"' || c == b'\'';
+        let triple = quote && rest.starts_with(&[c; 3]);
+        let escapes = !matches!(inside, Some((b'*' | b'$', _))) && inside.is_none_or(|(_, n)| n < RAW);
+        if c == b'\\' && escapes {
+            i += 1;
+        } else if let Some((b'*', depth)) = inside {
+            if rest.starts_with(b"*/") {
+                inside = (depth > 1).then_some((b'*', depth - 1));
+                i += 1;
+            } else if nests && rest.starts_with(b"/*") {
+                inside = Some((b'*', depth + 1));
+                i += 1;
+            }
+        } else if let Some((b'$', _)) = inside {
+            // Groovy: `$/ text /$`, in which `$/` and `$$` are escapes.
+            if rest.starts_with(b"/$") {
+                inside = None;
+                i += 1;
+            } else if rest.starts_with(b"$/") || rest.starts_with(b"$$") {
+                i += 1;
+            }
+        } else if let Some((b'/', _)) = inside {
+            if c == b'/' {
+                inside = None;
+            }
+        } else if let Some((q, n)) = inside {
+            let signs = || rest[3..].iter().take_while(|x| **x == b'#').count();
+            if triple && c == q && (n <= RAW || signs() >= n - RAW) {
+                inside = None;
+                // Scala: `"hi""""` ends with a quote of its own.
+                let run = rest.iter().take_while(|x| **x == q).count();
+                i += if n == RAW { run - 1 } else { 2 };
+            }
+        } else if let Some(q) = short {
+            if c == q {
+                short = None;
+            }
+        } else if triple {
+            // Scala's have no escapes, and Swift's none in `#"""`.
+            let signs = b[..i].iter().rev().take_while(|x| **x == b'#').count();
+            let n = match lang {
+                Quotes::Scala => RAW,
+                Quotes::Swift if signs > 0 => RAW + signs,
+                _ => 3,
+            };
+            inside = Some((c, n));
+            i += 2;
+        } else if lang != Quotes::Python && rest.starts_with(b"/*") {
+            inside = Some((b'*', 1));
+            i += 1;
+        } else if rest.starts_with(comment) {
+            break;
+        } else if lang == Quotes::Groovy && (c == b'/' || rest.starts_with(b"$/")) {
+            // A string only where a value is expected, else a division.
+            let before = b[..i].trim_ascii_end();
+            if before.last().is_some_and(|x| b"=(,[:~?&|!+{;".contains(x)) || before.ends_with(b"return") {
+                inside = Some((c, 3));
+                i += (c == b'$') as usize;
+            }
+        } else if quote && b[i + 1..].contains(&c) {
+            short = Some(c);
+        }
+        i += 1;
+    }
+    inside
+}
+
+/// Whether a string may be left open at the end of a shell-like line. The
+/// quoting rules differ (`'a\'`, `$'it\'s'`), so it is if any of them says so.
+fn leaves_open(line: &str) -> bool {
+    let odd = ['"', '\'', '`'].iter().any(|q| line.matches(*q).count() % 2 == 1);
+    let scan = |escape_in_single: bool| {
+        let mut open = None;
+        let mut cs = line.chars();
+        while let Some(c) = cs.next() {
+            match (c, open) {
+                ('\\', o) if o != Some('\'') || escape_in_single => {
+                    cs.next();
+                }
+                ('"' | '\'' | '`', None) => open = Some(c),
+                (c, Some(o)) if c == o => open = None,
+                _ => {}
+            }
+        }
+        open.is_some()
+    };
+    odd || scan(false) || scan(true)
+}
+
+/// Strings over several lines with other signs than quotes: what starts one,
+/// and its end (`{}`: what the sign has in its group). No end: just that line.
+fn other_strings(lang: &str) -> Option<(&'static str, &'static str)> {
+    Some(match lang {
+        "Nix" => ("''", "''"),
+        "jsonnet" => (r"\|\|\|", "|||"),
+        "CMake" => (r"\[(=*)\[", "]{}]"),
+        "OCaml" => (r"\{([a-z_]*)\|", "|{}}"),
+        "Haskell" => (r"\[[A-Za-z_.]+\|", "|]"),
+        "Ruby" | "Ruby on Rails" => (r"%[qQwWiIrx]?([(\[{<])", "{}"),
+        "Elixir" => (r"~[a-zA-Z]+([(\[{<|/])", "{}"),
+        "Zig" => (r"\\\\", ""),
+        _ => return None,
+    })
+}
+
+/// Whether such a string is left open at the end of a line.
+fn other_open(line: &str, start: &regex::Regex, end: &str) -> bool {
+    let mut at = 0;
+    while let Some(c) = start.captures_at(line, at) {
+        let sign = match c.get(1).map_or("", |m| m.as_str()) {
+            "(" => ")",
+            "[" => "]",
+            "{" => "}",
+            "<" => ">",
+            s => s,
+        };
+        let from = c.get(0).unwrap().end();
+        match line[from..].find(&end.replace("{}", sign)) {
+            Some(p) => at = from + p + end.len().max(1),
+            None => return true,
+        }
+        if at >= line.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn clean(text: &str, trim_trailing: bool, strings: bool, other: Option<(&str, &str)>, after: fn(Inside, &str) -> Inside) -> String {
     let mut out = String::with_capacity(text.len());
     let mut blanks = 0;
-    let mut inside: Option<&str> = None;
+    let mut inside: Inside = None;
     let body = text.trim_end_matches('\n');
+    let mut docs: std::collections::VecDeque<Heredoc> = Default::default();
+    // A string left open. Where it ends is a guess (an apostrophe in a comment
+    // looks the same), so everything after it stays as it is.
+    let mut open = false;
+    let other = other.and_then(|(start, end)| Some((regex::Regex::new(start).ok()?, end)));
     for line in body.split('\n') {
-        let was_inside = inside.is_some();
-        let mut rest = line;
-        loop {
-            let hit = match inside {
-                Some(f) => rest.find(f).map(|p| (p, f)),
-                None => FENCES.iter().filter_map(|f| rest.find(f).map(|p| (p, *f))).min(),
-            };
-            let Some((p, f)) = hit else { break };
-            inside = if inside.is_some() { None } else { Some(f) };
-            rest = &rest[p + f.len()..];
+        if strings {
+            let mut only_this = false;
+            let in_doc = !docs.is_empty();
+            if let Some(d) = docs.front() {
+                if d.ends_at(line) {
+                    docs.pop_front();
+                }
+            } else if !open {
+                docs.extend(heredocs(line));
+                let comment = line.trim_start_matches(ws).starts_with('#');
+                open = !comment && leaves_open(line);
+                if let Some((start, end)) = &other
+                    && !comment
+                {
+                    only_this = end.is_empty() && start.is_match(line);
+                    open |= !end.is_empty() && other_open(line, start, end);
+                }
+            }
+            if in_doc || open || only_this || !docs.is_empty() {
+                for _ in 0..std::mem::take(&mut blanks) {
+                    out.push('\n');
+                }
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
         }
+        let was_inside = inside.is_some();
+        inside = after(inside, line);
         let raw = was_inside || inside.is_some();
         let l = if trim_trailing && inside.is_none() { line.trim_end_matches(ws) } else { line };
+        // `\ ` at the end is an escaped space, not a lost one.
+        let escaped = strings && l.len() < line.len() && l.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+        let l = if escaped { line } else { l };
         if l.trim_matches(ws).is_empty() && !raw {
             blanks += 1;
             continue;
@@ -758,6 +1092,42 @@ pub fn whitespace(text: &str, trim_trailing: bool) -> String {
         blanks = 0;
         out.push_str(l);
         out.push('\n');
+    }
+    out
+}
+
+struct Heredoc {
+    /// The word on the line that ends it.
+    end: String,
+    /// What was between `<<` and the word: `-`, `~`, `<` (PHP) or nothing.
+    kind: char,
+}
+
+impl Heredoc {
+    fn ends_at(&self, line: &str) -> bool {
+        match self.kind {
+            '<' => line.trim_matches(ws).strip_prefix(self.end.as_str()).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')),
+            '~' => line.trim_start_matches(ws) == self.end,
+            // Ruby allows spaces here, but the shell does not.
+            '-' => line.trim_start_matches('\t') == self.end,
+            _ => line == self.end,
+        }
+    }
+}
+
+/// The heredocs that start on a line (`<<EOF`, `<<-'X'`, `<<<PHP`).
+fn heredocs(line: &str) -> Vec<Heredoc> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(p) = rest.find("<<") {
+        rest = &rest[p + 2..];
+        let kind = rest.chars().next().filter(|c| "<-~".contains(*c)).unwrap_or(' ');
+        let r = rest.trim_start_matches('<').trim_start_matches(['-', '~']).trim_start_matches([' ', '\t']);
+        let r = r.trim_start_matches(['"', '\'', '`', '\\']);
+        let n = r.find(|c: char| !(c.is_alphanumeric() || "_-.!".contains(c))).unwrap_or(r.len());
+        if n > 0 && !r.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push(Heredoc { end: r[..n].to_string(), kind });
+        }
     }
     out
 }
@@ -1048,6 +1418,7 @@ fn closer_of(c: char) -> char {
 }
 
 /// A bracket that is still open.
+#[derive(Clone)]
 struct Open {
     ch: char,
     level: usize,
@@ -1061,14 +1432,63 @@ fn is_case_label(t: &str) -> bool {
 
 /// Re-indent a brace language by its bracket structure.
 pub fn brace(text: &str, unit: &str, cfg: &BraceCfg) -> String {
+    brace_part(text, 0, unit, cfg, "", 0, false).0
+}
+
+/// The same for the lines after the first `from`: with `base` in front, and
+/// `less` levels less. Also returns the lowest level of them.
+/// `alone`: it is not known what is above these lines.
+fn brace_part(text: &str, from: usize, unit: &str, cfg: &BraceCfg, base_pad: &str, less: usize, alone: bool) -> (String, usize) {
     let text = text.trim_end_matches(['\n', ' ', '\t']);
     let mut out: Vec<String> = Vec::new();
     let mut st = St::Code;
     let mut stack: Vec<Open> = Vec::new();
+    // What was open at each `#if`: its other branches start from there too. And
+    // what was at the end of the branch with the fewest, which goes on after it.
+    let mut ifs: Vec<(Vec<Open>, Option<Vec<Open>>)> = Vec::new();
+    // What was open before a `#define`, which may hold half a block.
+    let mut define: Option<Vec<Open>> = None;
     let mut blank_pending = false;
-    for line in text.split('\n') {
+    let mut first = 0;
+    let mut least: Option<usize> = None;
+    // The last line of code ends where something new begins.
+    let mut fresh: Option<bool> = None;
+    // How far the comment we are in was moved, in columns.
+    let mut moved = 0isize;
+    let tab = if unit.starts_with('\t') { 4 } else { unit.len().max(1) };
+    let lead = |l: &str| l.chars().take_while(|c| *c == ' ' || *c == '\t').fold(0, |n, c| if c == '\t' { n + tab - n % tab } else { n + 1 }) as isize;
+    let lines: Vec<&str> = text.split('\n').collect();
+    if alone {
+        stack = missing_openers(cfg, &lines);
+    }
+    for (at, &line) in lines.iter().enumerate() {
+        if at == from {
+            first = out.len();
+            blank_pending = false;
+            moved = 0; // A comment that begins above stays where it is.
+        }
         let start = st.clone();
+        let ended = at == 0 || !lines[at - 1].trim_end_matches(ws).ends_with('\\');
+        if ended && let Some(s) = define.take() {
+            stack = s;
+        }
         let masked = mask_line(&cfg.lex, &mut st, line);
+        if matches!(start, St::Comment(_)) {
+            // The lines of a comment move together, so drawings survive.
+            let t = line.trim_matches(ws);
+            if t.is_empty() {
+                out.push(String::new());
+            } else if moved == 0 {
+                out.push(line.trim_end_matches(ws).to_string());
+            } else {
+                let n = (lead(line) + moved).max(0) as usize;
+                let pad = if unit.starts_with('\t') { format!("{}{}", "\t".repeat(n / tab), " ".repeat(n % tab)) } else { " ".repeat(n) };
+                out.push(format!("{pad}{t}"));
+            }
+            let level = stack.last().map_or(0, |o| o.level + 1 + o.cases as usize);
+            update_stack(&masked, cfg, &mut stack, level);
+            continue;
+        }
         if matches!(start, St::Str { .. }) {
             // Inside a multi-line string: the text is content, leave it alone.
             out.push(line.to_string());
@@ -1084,9 +1504,13 @@ pub fn brace(text: &str, unit: &str, cfg: &BraceCfg) -> String {
         let body = if ends_in_string { line.trim_start_matches(ws) } else { trimmed };
         let base = stack.last().map_or(0, |o| o.level + 1 + o.cases as usize);
         let mut level;
-        if matches!(start, St::Comment(_)) {
-            level = base;
-        } else {
+        // Only code counts: no comments, and no `#if` between two lines.
+        let code = masked.trim_matches(ws).trim_end_matches('\\').trim_end_matches(ws);
+        let was_fresh = fresh.unwrap_or(alone && ends_item(cfg, code));
+        if !code.is_empty() && !(cfg.preproc && code.starts_with('#') && !code[1..].trim_start_matches(ws).starts_with("define")) {
+            fresh = Some(code.ends_with(['{', '(', '[', ',']));
+        }
+        {
             let mt = masked.trim_start_matches(ws);
             let lead_ws = masked.len() - mt.len();
             let first_is_code = line.len() > lead_ws && masked.as_bytes().get(lead_ws) == line.as_bytes().get(lead_ws);
@@ -1111,16 +1535,37 @@ pub fn brace(text: &str, unit: &str, cfg: &BraceCfg) -> String {
                         }
                     }
                 } else if first_is_code
+                    && !was_fresh
+                    && !(cfg.preproc && is_field(code))
                     && ((mt.starts_with('.') && !mt.starts_with("..") && !mt[1..].starts_with(|c: char| c.is_ascii_digit()))
                         || mt.starts_with("&&")
                         || mt.starts_with("||")
-                        || (mt.starts_with("? ") && cfg.lex.regex))
+                        || (["? ", ": ", "?."].iter().any(|s| mt.starts_with(s)) && cfg.lex.regex))
                 {
                     level += 1;
                 }
             }
             if cfg.preproc && trimmed.starts_with('#') {
                 level = 0;
+                let word = trimmed[1..].trim_start_matches(ws);
+                if word.starts_with("if") {
+                    if ifs.len() < MAX_DEPTH {
+                        ifs.push((stack.clone(), None));
+                    }
+                } else if word.starts_with("el") {
+                    if let Some((before, fewest)) = ifs.last_mut() {
+                        let end = std::mem::replace(&mut stack, before.clone());
+                        if fewest.as_ref().is_none_or(|f| end.len() < f.len()) {
+                            *fewest = Some(end);
+                        }
+                    }
+                } else if word.starts_with("endif") {
+                    if let Some((_, Some(fewest))) = ifs.pop() && fewest.len() < stack.len() {
+                        stack = fewest;
+                    }
+                } else if word.starts_with("define") {
+                    define = Some(stack.clone());
+                }
             }
         }
         // Blank lines: keep one, but not right after an opening bracket or before a closing one.
@@ -1133,22 +1578,73 @@ pub fn brace(text: &str, unit: &str, cfg: &BraceCfg) -> String {
             }
             blank_pending = false;
         }
-        let text = if matches!(start, St::Comment(_)) && trimmed.starts_with('*') { format!(" {body}") } else { body.to_string() };
-        out.push(format!("{}{}", unit.repeat(level.min(MAX_DEPTH)), text));
+        let left = cfg.preproc && trimmed.starts_with('#');
+        if at >= from && !left {
+            least = Some(least.map_or(level, |l| l.min(level)));
+        }
+        let pad = if left { String::new() } else { format!("{base_pad}{}", unit.repeat(level.saturating_sub(less).min(MAX_DEPTH))) };
+        if matches!(st, St::Comment(_)) {
+            let least = lines[at + 1..]
+                .iter()
+                .scan(false, |done, l| (!std::mem::replace(done, l.contains("*/"))).then_some(*l))
+                .filter(|l| !l.trim_matches(ws).is_empty())
+                .map(lead)
+                .min()
+                .unwrap_or(0);
+            // Not further left than there is room.
+            moved = (lead(&pad) - lead(line)).max(-least);
+        }
+        out.push(format!("{pad}{body}"));
         update_stack(&masked, cfg, &mut stack, level);
     }
-    let mut s = out.join("\n");
+    let mut s = out[first..].join("\n");
     s.push('\n');
-    s
+    (s, least.unwrap_or(0))
 }
 
-fn update_stack(masked: &str, cfg: &BraceCfg, stack: &mut Vec<Open>, level: usize) {
+/// `.name = value` or `.name[1].x = value`, and not the end of a statement.
+fn is_field(code: &str) -> bool {
+    let Some(r) = code.strip_prefix('.') else { return false };
+    let name = r.trim_start_matches(|c: char| c.is_alphanumeric() || "_.[] \t".contains(c));
+    r.starts_with(|c: char| c.is_alphabetic() || c == '_') && name.starts_with('=') && !name.starts_with("==") && !code.ends_with(';')
+}
+
+/// The first of some lines is an item of a list, with a comma, and not the
+/// first part of a call.
+fn ends_item(cfg: &BraceCfg, code: &str) -> bool {
+    let count = |open: bool| code.chars().filter(|&c| cfg.brackets.chars().any(|o| c == if open { o } else { closer_of(o) })).count();
+    code.ends_with(',') && count(true) == count(false)
+}
+
+/// Brackets that are closed in these lines, but were opened above them.
+fn missing_openers(cfg: &BraceCfg, lines: &[&str]) -> Vec<Open> {
+    let mut st = St::Code;
+    let (mut open, mut missing) = (Vec::new(), Vec::new());
+    for l in lines {
+        for c in mask_line(&cfg.lex, &mut st, l).chars() {
+            if cfg.brackets.contains(c) {
+                open.push(c);
+            } else if let Some(o) = cfg.brackets.chars().find(|&o| closer_of(o) == c) {
+                if open.last() == Some(&o) {
+                    open.pop();
+                } else if open.is_empty() && missing.len() < MAX_DEPTH {
+                    missing.push(o);
+                }
+            }
+        }
+    }
+    missing.iter().rev().enumerate().map(|(level, &ch)| Open { ch, level, cases: false }).collect()
+}
+
+fn update_stack(masked: &str, cfg: &BraceCfg, stack: &mut Vec<Open>, mut level: usize) {
     for c in masked.chars() {
         if cfg.brackets.contains(c) {
             stack.push(Open { ch: c, level, cases: false });
         } else if cfg.brackets.chars().any(|o| closer_of(o) == c) {
             // Only look a little way up: anything further is a mismatch.
             if let Some(up) = stack.iter().rev().take(3).position(|o| closer_of(o.ch) == c) {
+                // `if (a &&` / `b) {`: the block belongs to the `if`.
+                level = level.min(stack[stack.len() - up - 1].level);
                 stack.truncate(stack.len() - up - 1);
             }
         }
@@ -1160,13 +1656,24 @@ fn update_stack(masked: &str, cfg: &BraceCfg, stack: &mut Vec<Open>, level: usiz
 /// Re-indent Lua by its brackets and `then … end` words. Every line goes at
 /// most one level deeper than the line that opened its block.
 pub fn lua(text: &str, unit: &str) -> String {
+    lua_part(text, 0, unit, "", 0).0
+}
+
+/// See `brace_part`.
+fn lua_part(text: &str, from: usize, unit: &str, base: &str, less: usize) -> (String, usize) {
     const WORD: char = 'w';
     let mut out: Vec<String> = Vec::new();
     let mut st = St::Code;
     // What was opened, and the level of its line.
     let mut stack: Vec<(char, usize)> = Vec::new();
     let mut blank_pending = false;
-    for line in text.trim_end_matches(['\n', ' ', '\t']).split('\n') {
+    let mut first = 0;
+    let mut least: Option<usize> = None;
+    for (at, line) in text.trim_end_matches(['\n', ' ', '\t']).split('\n').enumerate() {
+        if at == from {
+            first = out.len();
+            blank_pending = false;
+        }
         let start = st.clone();
         let masked = mask_line(&LUA_LEX, &mut st, line);
         // Only the code, with spaces for everything else.
@@ -1219,16 +1726,20 @@ pub fn lua(text: &str, unit: &str) -> String {
         if std::mem::take(&mut blank_pending) {
             out.push(String::new());
         }
+        if at >= from && start == St::Code {
+            least = Some(least.map_or(level, |l| l.min(level)));
+        }
+        let pad = format!("{base}{}", unit.repeat(level.saturating_sub(less).min(MAX_DEPTH)));
         out.push(match (&start, &st) {
             // Long strings and comments stay as they are.
-            (St::Code, St::Str { .. }) => format!("{}{}", unit.repeat(level.min(MAX_DEPTH)), line.trim_start_matches(ws)),
-            (St::Code, _) => format!("{}{trimmed}", unit.repeat(level.min(MAX_DEPTH))),
+            (St::Code, St::Str { .. }) => format!("{pad}{}", line.trim_start_matches(ws)),
+            (St::Code, _) => format!("{pad}{trimmed}"),
             _ => line.to_string(),
         });
     }
-    let mut s = out.join("\n");
+    let mut s = out[first..].join("\n");
     s.push('\n');
-    s
+    (s, least.unwrap_or(0))
 }
 
 // ====================================================================== JSON
@@ -1893,8 +2404,8 @@ mod tests {
 
     #[test]
     fn whitespace_cleanup() {
-        assert_eq!(whitespace("a  \n\n\n\n\nb\t\n\n", true), "a\n\n\nb\n");
-        assert_eq!(whitespace("a  \nb", false), "a  \nb\n");
+        assert_eq!(whitespace("a  \n\n\n\n\nb\t\n\n", true, true), "a\n\n\nb\n");
+        assert_eq!(whitespace("a  \nb", false, false), "a  \nb\n");
     }
 
     fn fmt(lang: &str, text: &str) -> Result<String, String> {
@@ -2202,7 +2713,7 @@ mod corpus {
             let first = text.lines().next().unwrap_or("");
             let lang = crate::highlight::detect(Some(&f), first);
             let kind = builtin_for(lang.as_deref());
-            if matches!(kind, Builtin::Untouched | Builtin::Whitespace { .. }) {
+            if matches!(kind, Builtin::Untouched | Builtin::Triple(_) | Builtin::Whitespace { .. }) {
                 continue;
             }
             let key = lang.clone().unwrap_or_default();

@@ -10,7 +10,7 @@ readme = "README.md"
 [dependencies]
 chardetng = "1"
 dirs = "6"
-eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "system_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "system_fonts", "accesskit"] }
 egui-phosphor = "0.15"
 egui_extras = { version = "0.38", default-features = false, features = ["image", "gif", "webp"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
@@ -27,6 +27,8 @@ two-face = "0.5"
 unicode-width = "0.2"
 emojis = "0.9.1"
 resvg = "0.51.0"
+# The one egui uses, to check fonts before egui does.
+skrifa = "0.49"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
@@ -36,6 +38,9 @@ ratex-types = "0.1.16"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 flate2 = "1.1.11"
+smithay-clipboard = "0.7.3"
+raw-window-handle = "0.6"
+ignore = "0.4.35"
 
 [profile.release]
 opt-level = 3
@@ -47,4 +52,5 @@ strip = true
 opt-level = 2
 
 [dev-dependencies]
+egui_system_font_provider = "0.38"
 egui_kittest = { version = "0.38", features = ["eframe", "snapshot", "wgpu"] }

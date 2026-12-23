@@ -1,9 +1,16 @@
 //! Shirusu — a fast, modern text editor in the spirit of Notepad++.
 
 mod app;
+mod cli;
 mod document;
 mod editor;
 mod fileio;
+mod files;
+mod admin;
+mod indent;
+mod pairs;
+mod macros;
+mod marks;
 mod fonts;
 mod format;
 mod highlight;
@@ -11,42 +18,62 @@ mod markdown;
 mod mddom;
 mod mdmedia;
 mod mdview;
+mod mdwrite;
 mod ops;
+mod replace;
 mod search;
 mod state;
 mod theme;
-
-use std::path::PathBuf;
+mod tree;
 
 fn main() -> eframe::Result {
     if std::env::args_os().nth(1).is_some_and(|a| a == mdmedia::DRAW_OPTION) {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(mdmedia::draw_picture(&args));
     }
-    let mut new_window = false;
-    let mut files: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        match arg.to_str() {
-            Some("--new-window" | "-n") => new_window = true,
-            Some("--help" | "-h") => {
-                println!("Usage: shirusu [--new-window] [FILE...]");
-                return Ok(());
-            }
-            Some("--version" | "-V") => {
-                println!("shirusu {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            _ => {
-                let p = PathBuf::from(arg);
-                let p = if p.is_relative() { std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p) } else { p };
-                files.push(p);
+    let dir = std::env::current_dir().unwrap_or_default();
+    let mut asked = match cli::parse(std::env::args_os().skip(1), &dir) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("shirusu: {e}\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    };
+    if asked.help {
+        println!("{}", cli::USAGE);
+        return Ok(());
+    }
+    if asked.version {
+        println!("shirusu {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if let Some(f) = asked.files.iter_mut().find(|f| f.piped) {
+        match cli::keep_piped() {
+            Ok(p) => f.path = p,
+            Err(e) => {
+                eprintln!("shirusu: could not read what is piped in: {e}");
+                std::process::exit(1);
             }
         }
     }
 
     // Hand files to a window that is already open, and exit.
-    if !new_window && state::send_to_running(&files) {
-        return Ok(());
+    if !asked.new_window {
+        let socket = state::socket_path();
+        let mut sent = cli::send(&socket, &asked.files, asked.wait);
+        if asked.wait && matches!(sent, cli::Sent::Nobody) {
+            // The new window stays when the files are closed.
+            sent = cli::send_to_new(&socket, &asked.files);
+            if matches!(sent, cli::Sent::Nobody) {
+                eprintln!("shirusu: no window could be opened");
+                std::process::exit(1);
+            }
+        }
+        match sent {
+            cli::Sent::Nobody => {}
+            cli::Sent::Taken | cli::Sent::Closed(true) => return Ok(()),
+            cli::Sent::Closed(false) => std::process::exit(1),
+        }
     }
     let store = state::Store::open();
 
@@ -57,7 +84,7 @@ fn main() -> eframe::Result {
             .with_title("Shirusu")
             .with_app_id("shirusu")
             .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([420.0, 260.0])
+            .with_min_inner_size([240.0, 160.0])
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -68,7 +95,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(cc, files, store)))
+            Ok(Box::new(app::App::asked(cc, asked.files, store)))
         }),
     );
     if result.is_err() && egl_hint {

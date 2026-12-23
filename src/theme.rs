@@ -47,6 +47,28 @@ impl Default for Palette {
     }
 }
 
+impl Palette {
+    pub fn light() -> Palette {
+        let c = hex_u32;
+        Palette {
+            background: c(0xfbfbfe),
+            surface: c(0xfbfbfe),
+            surface_low: c(0xf0f1f6),
+            surface_container: c(0xe9ebf1),
+            on_surface: c(0x1a1c20),
+            on_surface_variant: c(0x44474e),
+            outline: c(0x74777f),
+            outline_variant: c(0xc4c6d0),
+            primary: c(0x3a5f9e),
+            on_primary: c(0xffffff),
+            secondary: c(0x565f71),
+            tertiary: c(0x7a4f80),
+            error: c(0xba1a1a),
+            dark: false,
+        }
+    }
+}
+
 fn hex_u32(h: u32) -> Color32 {
     Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
 }
@@ -87,9 +109,9 @@ impl PaletteWatcher {
         self.seen.iter().filter(|(_, s)| s.is_some()).find_map(|(p, _)| read_palette(p))
     }
 
-    pub fn load() -> (Palette, PaletteWatcher) {
+    pub fn load() -> (Option<Palette>, PaletteWatcher) {
         let w = Self::look();
-        (w.read().unwrap_or_default(), w)
+        (w.read(), w)
     }
 
     pub fn watched(&self) -> Vec<(PathBuf, Option<Stamp>)> {
@@ -372,7 +394,7 @@ impl Theme {
             pressed: mix(pal.surface_low, fg, 0.13),
             text: fg,
             text_dim: pal.on_surface_variant,
-            text_faint: mix(bg, pal.on_surface_variant, 0.55),
+            text_faint: mix(bg, pal.on_surface_variant, if dark { 0.55 } else { 0.66 }),
             accent: pal.primary,
             on_accent: pal.on_primary,
             selection: mix(bg, pal.primary, if dark { 0.30 } else { 0.25 }),

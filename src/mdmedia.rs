@@ -14,7 +14,7 @@ use std::time::Duration;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Source {
-    /// A file, with its modification time so that changes show up.
+    /// A file, with a number for its state so that changes show up.
     File(PathBuf, u64),
     Web(String),
     Data(String),
@@ -84,28 +84,76 @@ const BUDGET: usize = 384 << 20;
 /// Pictures on one page beyond this are not loaded.
 const MAX_ITEMS: usize = 5000;
 
-type Results = Arc<Mutex<Vec<(Source, Result<Decoded, String>)>>>;
+/// With the scale of the screen it was drawn for.
+type Results = Arc<Mutex<Vec<(Source, f32, Result<Decoded, String>)>>>;
 
 #[derive(Default)]
 pub struct Media {
     items: HashMap<Source, Item>,
+    /// The last state of each file that could be shown.
+    shown: HashMap<PathBuf, Source>,
     results: Results,
     /// Rises whenever something finished loading.
     pub generation: u64,
+    /// Pixels for a point, last time.
+    scale: f32,
     bytes: usize,
+}
+
+/// Drawn anew for another scale. (Not from the web, or it would be fetched again.)
+fn is_drawing(src: &Source) -> bool {
+    match src {
+        Source::Math { .. } | Source::Mermaid { .. } => true,
+        Source::File(p, _) => p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")),
+        Source::Data(d) => d.contains("image/svg"),
+        Source::Web(_) => false,
+    }
 }
 
 impl Media {
     /// Take in what the background threads finished.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        let scale = ctx.pixels_per_point();
+        if self.scale != scale {
+            if self.scale != 0.0 {
+                let bytes = &mut self.bytes;
+                self.items.retain(|s, i| {
+                    let stays = !is_drawing(s);
+                    if !stays {
+                        *bytes = bytes.saturating_sub(i.bytes);
+                    }
+                    stays
+                });
+                self.generation += 1;
+            }
+            self.scale = scale;
+        }
         let done = std::mem::take(&mut *self.results.lock().unwrap());
         let now = ctx.cumulative_frame_nr();
-        for (src, r) in done {
+        for (src, at, r) in done {
+            if at != scale && is_drawing(&src) {
+                continue; // It is being drawn again.
+            }
             // No longer wanted?
             let Some(item) = self.items.get(&src) else { continue };
             let again = item.again;
             if !again {
                 self.generation += 1;
+            }
+            let old = if let Source::File(p, _) = &src { self.shown.get(p).filter(|o| **o != src).cloned() } else { None };
+            if let (Err(_), Some(_), Source::File(p, state)) = (&r, &old, &src)
+                && modified(p) != *state
+            {
+                // Read while it was being written: it will be read again.
+                continue;
+            }
+            // Only the new one is needed from now on.
+            if let Source::File(p, _) = &src {
+                let gone: Vec<Source> = self.items.iter().filter(|(s, i)| **s != src && matches!(s, Source::File(q, _) if q == p) && !(old.as_ref() != Some(*s) && matches!(i.state, State::Loading))).map(|(s, _)| s.clone()).collect();
+                for s in gone {
+                    self.bytes -= self.items.remove(&s).map_or(0, |i| i.bytes);
+                }
+                self.shown.insert(p.clone(), src.clone());
             }
             let mut bytes = 0;
             let state = match r {
@@ -126,7 +174,9 @@ impl Media {
                 }
             };
             self.bytes += bytes;
-            self.items.insert(src, Item { state, bytes, used: now, again: false });
+            if let Some(old) = self.items.insert(src, Item { state, bytes, used: now, again: false }) {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+            }
         }
     }
 
@@ -157,9 +207,11 @@ impl Media {
         for pool in [&LOCAL, &WEB] {
             pool.jobs.lock().unwrap().retain(|j| j.owner != mine);
         }
-        self.items.retain(|_, i| !matches!(i.state, State::Loading) && !i.again);
+        // What failed gets another chance: the network may be back.
+        self.items.retain(|_, i| !matches!(i.state, State::Loading | State::Failed(_)) && !i.again);
         if self.items.len() > MAX_ITEMS / 2 {
             self.items.clear();
+            self.shown.clear();
             self.bytes = 0;
         }
     }
@@ -174,6 +226,23 @@ impl Media {
         self.items.insert(src.clone(), Item { state: State::Loading, bytes: 0, used: 0, again: false });
         self.start(ctx, src);
         State::Loading
+    }
+
+    /// A picture and what to paint for it: while the new state of a file is
+    /// loaded, that is the old one.
+    pub fn picture(&mut self, ctx: &egui::Context, src: Source, waiting: &mut bool) -> (State, Source) {
+        let state = self.get(ctx, &src);
+        if !matches!(state, State::Loading) {
+            return (state, src);
+        }
+        *waiting = true;
+        if let Source::File(p, _) = &src
+            && let Some(old) = self.shown.get(p)
+            && let Some(Item { state: State::Ready(p), .. }) = self.items.get(old)
+        {
+            return (State::Ready(p.clone()), old.clone());
+        }
+        (state, src)
     }
 
     /// Draw a picture that is ready, loading it again if it was dropped.
@@ -200,7 +269,7 @@ impl Media {
             owner,
             run: Box::new(move || {
                 let r = std::panic::catch_unwind(|| load(&src, scale, side)).unwrap_or_else(|_| Err("it could not be read".into()));
-                results.lock().unwrap().push((src, r));
+                results.lock().unwrap().push((src, scale, r));
                 ctx.request_repaint();
             }),
         });
@@ -632,16 +701,28 @@ fn draw_mermaid(code: &str, colors: &[[u8; 3]; 5]) -> Result<String, String> {
         *f = bg.clone();
     }
     let o = mermaid_rs_renderer::RenderOptions { theme: t, ..Default::default() };
-    mermaid_rs_renderer::render_with_options(code, o).map_err(|e| e.to_string())
+    use mermaid_rs_renderer as m;
+    match m::render_strict(code, o.clone()) {
+        // The check knows neither `A->>+B` nor `create participant B`, nor that
+        // whoever was not declared is added. The parser does.
+        Err(m::ParseError::UnknownParticipant { .. }) => {
+            let p = m::parse_mermaid(code).map_err(|e| e.to_string())?;
+            let l = m::compute_layout(&p.graph, &o.theme, &o.layout);
+            Ok(m::render_svg(&l, &o.theme, &o.layout))
+        }
+        r => r.map_err(|e| e.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------- glyphs
 
-/// Private characters standing for an empty box: U+F0000 plus its width in
+/// Characters standing for an empty box: U+50000 plus its width in
 /// quarter points, at a font size of `BOX_FONT`. They hold the place of
 /// pictures inside a line of text.
 pub const BOX_FONT: f32 = 8.0;
-const BOX_BASE: u32 = 0xF0000;
+/// Nothing is assigned there and it is not private use, where icon fonts
+/// (Nerd Fonts, SF Symbols) have their signs.
+const BOX_BASE: u32 = 0x50000;
 const BOX_MAX: u32 = 0xFFF0;
 
 pub fn box_char(width: f32) -> char {
@@ -710,9 +791,14 @@ fn color_emoji(cluster: &str, px: f32) -> Option<RasterizedGlyph> {
     Some(RasterizedGlyph { bitmap: GlyphBitmap { image, offset_px: vec2(0.0, -px), is_color: true }, advance_px: px * 1.25 })
 }
 
+/// Another number for each state of a file. The time alone is not enough: a
+/// copy may keep that of the original.
 pub fn modified(p: &Path) -> u64 {
-    let t = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let mut h = std::hash::DefaultHasher::new();
+    std::fs::metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec(), m.len(), m.ino())).hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]
@@ -836,3 +922,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "regress4_media.rs"]
+mod regress4_media;

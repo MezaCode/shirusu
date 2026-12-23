@@ -6,9 +6,7 @@ use crate::editor::EditorConfig;
 use crate::fileio::{self, Eol, Stamp};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -31,13 +29,32 @@ pub struct Settings {
     pub ui_font_size: f32,
     pub show_status_bar: bool,
     pub show_toolbar: bool,
+    /// Show the side panel while a folder is open.
+    pub show_folder: bool,
+    /// Leave out of it what `.gitignore` names, instead of showing it faintly.
+    pub hide_ignored: bool,
+    /// Unfold the panel to the file of the current tab.
+    pub follow_file: bool,
     /// Per-language formatter command lines, e.g. `"Python": ["black", "-q", "-"]`.
     /// `["builtin"]` always uses Shirusu's own formatter. `{file}` is the file's path.
     pub formatters: std::collections::BTreeMap<String, Vec<String>>,
     /// Folders whose own formatter programs and scripts Beautify may run.
+    #[serde(with = "any_paths")]
     pub trusted_folders: Vec<PathBuf>,
     /// Load pictures from the web in the Markdown reading view without asking.
     pub web_images: bool,
+    /// How much of the window the text has, side by side with the reading view.
+    pub split_ratio: f32,
+    /// The same for two files side by side.
+    pub pane_ratio: f32,
+    /// Of the text: a family name. Empty: the system's.
+    pub font: String,
+    /// `light`, `dark`, or empty for the desktop's.
+    pub colors: String,
+    /// Keys of commands that are not the usual ones, e.g. `"WordWrap": ["Alt+W"]`.
+    pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Macros saved under a name.
+    pub macros: Vec<crate::macros::Macro>,
 }
 
 impl Default for Settings {
@@ -48,9 +65,18 @@ impl Default for Settings {
             ui_font_size: 13.5,
             show_status_bar: true,
             show_toolbar: true,
+            show_folder: true,
+            hide_ignored: false,
+            follow_file: true,
             formatters: Default::default(),
             trusted_folders: Vec::new(),
             web_images: false,
+            split_ratio: 0.5,
+            pane_ratio: 0.5,
+            font: String::new(),
+            colors: String::new(),
+            shortcuts: Default::default(),
+            macros: Vec::new(),
         }
     }
 }
@@ -61,16 +87,84 @@ impl Settings {
         match std::fs::read_to_string(config_dir().join("settings.json")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
             Err(e) => (Settings::default(), Some(e.to_string())),
-            Ok(t) => match serde_json::from_str(&t) {
-                Ok(s) => (s, None),
+            Ok(t) => match serde_json::from_str::<Settings>(&t) {
+                Ok(s) => (s.sane(), None),
                 Err(e) => (Settings::default(), Some(e.to_string())),
             },
         }
     }
 
+    /// The file may hold any number, but a tab four billion wide would hang us.
+    pub fn sane(mut self) -> Settings {
+        let near = |v: f32, lo: f32, hi: f32, usual: f32| if v.is_finite() { v.clamp(lo, hi) } else { usual };
+        let (e, usual) = (&mut self.editor, EditorConfig::default());
+        e.tab_width = e.tab_width.clamp(1, 64);
+        e.font_size = near(e.font_size, 6.0, 72.0, usual.font_size);
+        e.line_height = near(e.line_height, 0.8, 5.0, usual.line_height);
+        self.pane_ratio = near(self.pane_ratio, 0.15, 0.85, 0.5);
+        self.split_ratio = near(self.split_ratio, 0.15, 0.85, 0.5);
+        self.ui_font_size = near(self.ui_font_size, 6.0, 72.0, 13.5);
+        self
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
+}
+
+/// Settings changed here (`base` to `mine`) put into a file somebody else may
+/// have changed too. Returns the text for the file and the settings in it, or
+/// `None` if the file has an error.
+pub fn merge_settings(base: &str, mine: &str, theirs: &str) -> Option<(String, Settings)> {
+    use serde_json::Value;
+    // What was added and removed here, in the list as it is there.
+    fn list(base: &Value, mine: &Value, theirs: Value) -> Value {
+        let (Value::Array(b), Value::Array(m), Value::Array(mut t)) = (base, mine, theirs) else { return mine.clone() };
+        let name = |v: &Value| v.get("name").unwrap_or(v).clone();
+        t.retain(|x| !b.contains(x) || m.contains(x));
+        for x in m.iter().filter(|x| !b.contains(x)) {
+            match t.iter_mut().find(|y| name(y) == name(x)) {
+                Some(y) => *y = x.clone(),
+                None => t.push(x.clone()),
+            }
+        }
+        Value::Array(t)
+    }
+    fn merge(base: &Value, mine: &Value, theirs: Value) -> Value {
+        match (base, mine, theirs) {
+            (Value::Object(b), Value::Object(m), Value::Object(mut t)) => {
+                for k in b.keys().chain(m.keys()) {
+                    match (b.get(k), m.get(k)) {
+                        (Some(x), Some(y)) if x == y => {}
+                        (Some(x), Some(y)) => {
+                            let there = t.remove(k).unwrap_or_else(|| x.clone());
+                            let lists = matches!(k.as_str(), "macros" | "trusted_folders");
+                            t.insert(k.clone(), if lists { list(x, y, there) } else { merge(x, y, there) });
+                        }
+                        (None, Some(y)) => {
+                            t.insert(k.clone(), y.clone());
+                        }
+                        _ => {
+                            t.remove(k);
+                        }
+                    }
+                }
+                Value::Object(t)
+            }
+            (b, m, t) => if b == m { t } else { m.clone() },
+        }
+    }
+    let read = |t: &str| serde_json::from_str::<Value>(t).ok();
+    let merged = merge(&read(base)?, &read(mine)?, read(theirs)?);
+    let s: Settings = serde_json::from_value(merged.clone()).ok()?;
+    // Entries we do not know stay in the file.
+    fn unknown(all: &Value, known: &Value) -> bool {
+        let Value::Object(all) = all else { return false };
+        all.iter().any(|(k, v)| known.get(k).is_none_or(|known| unknown(v, known)))
+    }
+    let extra = unknown(&merged, &serde_json::to_value(&s).ok()?);
+    let text = if extra { serde_json::to_string_pretty(&merged).ok()? } else { s.to_json() };
+    Some((text, s.sane()))
 }
 
 // ------------------------------------------------------------------ session
@@ -82,6 +176,15 @@ pub struct Session {
     pub active: usize,
     pub recent: Vec<PathBuf>,
     pub untitled_counter: usize,
+    /// The folder in the side panel.
+    #[serde(with = "any_path")]
+    pub folder: Option<PathBuf>,
+    /// What is unfolded in it.
+    #[serde(default, with = "any_paths")]
+    pub unfolded: Vec<PathBuf>,
+    /// What was searched for, the latest first.
+    #[serde(default)]
+    pub searches: Vec<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -94,6 +197,9 @@ pub struct TabState {
     /// The file as it was when the text was read from it.
     #[serde(default)]
     pub stamp: Option<Stamp>,
+    /// Of the content it had then.
+    #[serde(default)]
+    pub content: Option<u64>,
     pub cursor: usize,
     pub anchor: usize,
     pub scroll_line: usize,
@@ -102,6 +208,20 @@ pub struct TabState {
     pub eol: Eol,
     pub syntax: Option<String>,
     pub syntax_locked: bool,
+    #[serde(default)]
+    pub encoding_locked: bool,
+    #[serde(default)]
+    pub lock_guessed: bool,
+    /// The text has U+FFFD where bytes of the file could not be read.
+    #[serde(default)]
+    pub decode_errors: bool,
+    #[serde(default)]
+    pub mixed_eol: bool,
+    /// Markdown as text and formatted, side by side.
+    #[serde(default)]
+    pub md_split: bool,
+    #[serde(default)]
+    pub bookmarks: Vec<usize>,
 }
 
 /// Paths as text, or as raw bytes when they are not valid UTF-8.
@@ -134,6 +254,23 @@ mod any_path {
     }
 }
 
+/// The same for a list.
+mod any_paths {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::PathBuf;
+
+    #[derive(Serialize, Deserialize)]
+    struct One(#[serde(with = "super::any_path")] Option<PathBuf>);
+
+    pub fn serialize<S: Serializer>(p: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(p.iter().map(|p| One(Some(p.clone()))))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+        Ok(Vec::<One>::deserialize(d)?.into_iter().filter_map(|o| o.0).collect())
+    }
+}
+
 /// What `Store::load` found.
 #[derive(Default)]
 pub struct Restored {
@@ -141,6 +278,9 @@ pub struct Restored {
     pub active: usize,
     pub recent: Vec<PathBuf>,
     pub untitled_counter: usize,
+    pub folder: Option<PathBuf>,
+    pub unfolded: Vec<PathBuf>,
+    pub searches: Vec<String>,
     /// Something the user should know about.
     pub notice: Option<String>,
 }
@@ -154,12 +294,22 @@ pub struct Store {
     /// The main window: restores tabs and takes files from later launches.
     pub primary: bool,
     listening: bool,
+    /// The folder in the side panel, saved with the session.
+    pub folder: Option<PathBuf>,
+    pub unfolded: Vec<PathBuf>,
+    pub searches: Vec<String>,
     /// Document id -> (revision, backup file) already written.
     backed: HashMap<u64, (u64, String)>,
     /// Tabs whose backup could not be read. Kept, so nothing is thrown away.
     unreadable: Vec<TabState>,
+    /// Backups to delete once a session without them is saved.
+    stale: Vec<String>,
+    /// Backups that the session on disk names.
+    named: Vec<String>,
     /// Folders of closed windows whose tabs we took over: removed once saved.
     adopted: Vec<Adopted>,
+    /// Why the folder of the main window cannot be used.
+    unusable: Option<String>,
 }
 
 struct Adopted {
@@ -174,13 +324,20 @@ fn private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
 }
 
-/// Lock a session folder, or `None` if another window has it.
+/// Lock a session folder. `None`: another window has it.
+fn try_dir(dir: &Path) -> std::io::Result<Option<File>> {
+    private_dir(dir)?;
+    private_dir(&dir.join("backup"))?;
+    let f = File::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 fn lock_dir(dir: &Path) -> Option<File> {
-    private_dir(dir).ok()?;
-    private_dir(&dir.join("backup")).ok()?;
-    let f = File::options().create(true).truncate(false).write(true).open(dir.join("lock")).ok()?;
-    f.try_lock().ok()?;
-    Some(f)
+    try_dir(dir).ok().flatten()
 }
 
 impl Store {
@@ -189,16 +346,26 @@ impl Store {
     }
 
     fn open_in(root: PathBuf) -> Store {
+        let (first, unusable) = match try_dir(&root) {
+            Ok(l) => (l, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         let make = |dir, lock, primary| Store {
             dir,
             lock,
             primary,
             listening: false,
+            folder: None,
+            unfolded: Vec::new(),
+            searches: Vec::new(),
             backed: HashMap::new(),
             unreadable: Vec::new(),
+            stale: Vec::new(),
+            named: Vec::new(),
             adopted: Vec::new(),
+            unusable: unusable.clone(),
         };
-        if let Some(l) = lock_dir(&root) {
+        if let Some(l) = first {
             return make(root, Some(l), true);
         }
         for n in 1..1000 {
@@ -223,6 +390,7 @@ impl Store {
             if let Ok(t) = std::fs::read_to_string(state_dir().join("session.json")) {
                 out.recent = serde_json::from_str::<Session>(&t).map(|s| s.recent).unwrap_or_default();
             }
+            out.notice = self.unusable.as_ref().map(|e| format!("The saved session cannot be used ({e}). Unsaved text of last time is not shown; it is still in {}", state_dir().join("backup").display()));
             return out;
         }
         let dir = self.dir.clone();
@@ -230,6 +398,7 @@ impl Store {
         if damaged {
             out.notice = Some("The saved session was damaged. Unsaved text was recovered from its backups.".into());
         }
+        self.named = session.tabs.iter().filter_map(|t| t.backup.clone()).collect();
         for (i, t) in session.tabs.iter().enumerate() {
             if !all && t.backup.is_none() {
                 continue;
@@ -262,9 +431,15 @@ impl Store {
                 let (session, _) = read_session(&w);
                 let mut files = Vec::new();
                 for t in session.tabs.iter().filter(|t| t.backup.is_some()) {
-                    if let Ok(Some(d)) = restore_tab(&w, t) {
-                        files.extend(t.backup.clone());
-                        out.docs.push(d);
+                    match restore_tab(&w, t) {
+                        Ok(Some(d)) => {
+                            files.extend(t.backup.clone());
+                            out.docs.push(d);
+                        }
+                        Ok(None) => {}
+                        // Taken over before.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => out.notice = Some(format!("A backup of unsaved text could not be read ({e}). It was kept in {}", w.join("backup").display())),
                     }
                 }
                 for (name, d) in orphans(&w, &session) {
@@ -274,9 +449,23 @@ impl Store {
                 self.adopted.push(Adopted { dir: w, files, _lock: lock });
             }
         }
+        out.folder = session.folder.filter(|_| all);
+        out.unfolded = session.unfolded;
+        out.searches = session.searches;
         out.recent = session.recent;
         out.untitled_counter = session.untitled_counter.max(1);
         out
+    }
+
+    /// The text of this document is not in a file, so it is backed up.
+    fn wants_backup(d: &Document) -> bool {
+        !d.pending_load && d.load_error.is_none() && (d.is_dirty() || d.path.is_none()) && !(d.path.is_none() && d.len_chars() == 0)
+    }
+
+    /// Backups of text that was saved or thrown away since. They would come
+    /// back as unsaved work after a crash, in place of the newer file.
+    pub fn has_outdated(&self, docs: &[Document]) -> bool {
+        self.backed.keys().any(|id| !docs.iter().any(|d| d.id == *id && Self::wants_backup(d)))
     }
 
     /// Unsaved text of this document is safely in a backup.
@@ -295,20 +484,23 @@ impl Store {
         let mut tabs = Vec::new();
         let mut new_active = 0;
         let mut kept = HashMap::new();
-        let mut stale = Vec::new();
         for (i, d) in docs.iter().enumerate() {
             // Untitled empty tabs are not worth keeping.
             if d.path.is_none() && d.len_chars() == 0 {
                 continue;
             }
             let mut backup = None;
-            if !d.pending_load && d.load_error.is_none() && (d.is_dirty() || d.path.is_none()) {
+            if Self::wants_backup(d) {
                 let name = match self.backed.get(&d.id) {
                     Some((r, name)) if *r == d.revision => name.clone(),
                     old => {
                         let name = format!("{}.txt", fileio::random_name());
                         fileio::write_private(&backups.join(&name), d.rope.to_string().as_bytes())?;
-                        stale.extend(old.map(|(_, n)| n.clone()));
+                        // One no session names would come back as lost work.
+                        match old.map(|(_, n)| n.clone()) {
+                            Some(n) if !self.named.contains(&n) => _ = std::fs::remove_file(backups.join(n)),
+                            n => self.stale.extend(n),
+                        }
                         self.backed.insert(d.id, (d.revision, name.clone()));
                         name
                     }
@@ -324,23 +516,32 @@ impl Store {
                 untitled_name: d.untitled_name.clone(),
                 backup,
                 stamp: d.disk_stamp,
-                cursor: d.cursor,
-                anchor: d.anchor,
-                scroll_line: d.scroll_line,
+                content: d.known.filter(|_| Self::wants_backup(d)),
+                cursor: d.wanted.map_or(d.cursor, |w| w.0),
+                anchor: d.wanted.map_or(d.anchor, |w| w.0),
+                scroll_line: d.wanted.map_or(d.scroll_line, |w| w.1),
                 encoding: d.encoding.name().into(),
                 bom: d.bom,
                 eol: d.eol,
                 syntax: d.hl.syntax.clone(),
                 syntax_locked: d.syntax_locked,
+                encoding_locked: d.encoding_locked,
+                lock_guessed: d.lock_guessed,
+                decode_errors: d.decode_errors,
+                mixed_eol: d.mixed_eol,
+                md_split: d.md_split,
+                bookmarks: d.bookmarks.clone(),
             });
         }
         tabs.extend(self.unreadable.iter().cloned());
         let recent = recent.iter().filter(|p| p.to_str().is_some()).cloned().collect();
-        let s = Session { tabs, active: new_active, recent, untitled_counter };
+        let s = Session { tabs, active: new_active, recent, untitled_counter, folder: self.folder.clone(), unfolded: self.unfolded.clone(), searches: self.searches.clone() };
         let t = serde_json::to_string_pretty(&s).map_err(std::io::Error::other)?;
         fileio::write_private(&self.dir.join("session.json"), t.as_bytes())?;
+        self.named = s.tabs.iter().filter_map(|t| t.backup.clone()).collect();
 
         // Backups of documents that were saved or closed.
+        let mut stale = std::mem::take(&mut self.stale);
         stale.extend(self.backed.iter().filter(|(id, _)| !kept.contains_key(id)).map(|(_, (_, n))| n.clone()));
         for n in stale {
             let _ = std::fs::remove_file(backups.join(n));
@@ -390,6 +591,11 @@ impl Drop for Store {
                 let _ = std::fs::remove_file(self.dir.join("lock"));
                 let _ = std::fs::remove_dir(&self.dir);
             }
+        }
+        // Closing the file is not enough: a program being started right now
+        // holds a copy of it, and the next window would find the folder taken.
+        if let Some(l) = &self.lock {
+            let _ = l.unlock();
         }
     }
 }
@@ -445,6 +651,7 @@ fn restore_tab(dir: &Path, t: &TabState) -> std::io::Result<Option<Document>> {
             // Changed by someone else while we were closed?
             let now = fileio::stamp(p);
             d.disk_stamp = t.stamp;
+            d.known = t.content;
             d.disk_changed = match now {
                 _ if now == t.stamp => None,
                 Some(_) => Some(DiskChange::Modified),
@@ -456,25 +663,47 @@ fn restore_tab(dir: &Path, t: &TabState) -> std::io::Result<Option<Document>> {
         d.redetect_syntax();
         d
     } else if let Some(p) = &t.path {
-        if !p.exists() {
-            return Ok(None);
-        }
+        // Also if it is not there: its drive may not be connected yet. The tab
+        // says so, and can try again.
         Document::lazy(p.clone())
     } else {
         return Ok(None);
     };
     if let Some(enc) = encoding_rs::Encoding::for_label(t.encoding.as_bytes()) {
         d.encoding = enc;
+        d.encoding_locked = t.encoding_locked;
+        d.lock_guessed = t.lock_guessed;
+    }
+    // Sessions of the first version do not say so (nor have a checksum).
+    d.decode_errors = t.decode_errors || t.backup.is_some() && t.path.is_some() && t.content.is_none() && d.rope.chunks().any(|c| c.contains('\u{fffd}'));
+    d.mixed_eol = t.mixed_eol;
+    d.md_split = t.md_split;
+    d.bookmarks = t.bookmarks.clone();
+    d.bookmarks.sort_unstable();
+    d.bookmarks.dedup();
+    if !d.pending_load {
+        let n = d.rope.len_lines();
+        d.bookmarks.retain(|b| *b < n);
     }
     d.bom = t.bom;
     d.eol = t.eol;
-    // Lazily loaded documents clamp the cursor when they load.
-    d.cursor = if d.pending_load { t.cursor } else { t.cursor.min(d.len_chars()) };
+    if d.pending_load {
+        d.wanted = Some((t.cursor, t.scroll_line));
+    }
+    d.cursor = t.cursor.min(d.len_chars());
     d.anchor = d.cursor;
     d.scroll_line = t.scroll_line;
     if t.syntax_locked {
         d.syntax_locked = true;
         d.hl.set_syntax(t.syntax.clone());
+    }
+    // Perhaps backed up only because its file was away.
+    if t.backup.is_some() && d.path.as_ref().is_some_and(|p| fileio::stamp(p).is_some()) {
+        if d.is_big() {
+            d.look_soon = true;
+        } else {
+            d.look_now();
+        }
     }
     Ok(Some(d))
 }
@@ -482,45 +711,19 @@ fn restore_tab(dir: &Path, t: &TabState) -> std::io::Result<Option<Document>> {
 // ------------------------------------------------------------------ single instance
 
 /// In the per-user runtime folder, never in a shared one like /tmp.
-fn socket_path() -> PathBuf {
+pub fn socket_path() -> PathBuf {
     dirs::runtime_dir().unwrap_or_else(state_dir).join("shirusu.sock")
 }
 
-const HELLO: &[u8] = b"shirusu-open";
-
-/// Hand the files to an already running window. Returns true if one took them.
-pub fn send_to_running(files: &[PathBuf]) -> bool {
-    let Ok(mut s) = UnixStream::connect(socket_path()) else { return false };
-    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut msg = HELLO.to_vec();
-    for f in files {
-        msg.push(0);
-        msg.extend_from_slice(f.as_os_str().as_bytes());
-    }
-    let mut ack = [0u8; 2];
-    s.write_all(&msg).is_ok() && s.shutdown(std::net::Shutdown::Write).is_ok() && s.read_exact(&mut ack).is_ok() && &ack == b"ok"
-}
-
-pub fn serve(listener: UnixListener, ctx: eframe::egui::Context) -> mpsc::Receiver<Vec<PathBuf>> {
+pub fn serve(listener: UnixListener, ctx: eframe::egui::Context) -> mpsc::Receiver<crate::cli::Request> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
+        for stream in listener.incoming().flatten() {
             let (tx, ctx) = (tx.clone(), ctx.clone());
             // One thread each, so a stuck client blocks nobody.
             std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut msg = Vec::new();
-                if (&stream).take(1 << 20).read_to_end(&mut msg).is_err() {
-                    return;
-                }
-                let mut parts = msg.split(|&b| b == 0);
-                if parts.next() != Some(HELLO) {
-                    return;
-                }
-                let files = parts.filter(|p| !p.is_empty()).map(|p| PathBuf::from(std::ffi::OsStr::from_bytes(p))).collect();
-                if tx.send(files).is_ok() {
-                    let _ = stream.write_all(b"ok");
+                if let Some(r) = crate::cli::receive(stream) {
+                    let _ = tx.send(r);
                     ctx.request_repaint();
                 }
             });
@@ -547,21 +750,27 @@ impl Watcher {
         let (p2, c2) = (paths.clone(), changed.clone());
         std::thread::spawn(move || {
             // The last change reported per file, so each is reported once.
-            let mut told: HashMap<PathBuf, Option<Stamp>> = HashMap::new();
+            // Two tabs may know different states of one file.
+            let mut told: Vec<(PathBuf, Option<Stamp>, Option<Stamp>)> = Vec::new();
             loop {
                 std::thread::sleep(Duration::from_millis(1000));
                 let list = p2.lock().unwrap().clone();
                 let mut hits = Vec::new();
                 for (p, known) in &list {
                     let now = fileio::stamp(p);
-                    if now == *known {
-                        told.remove(p);
-                    } else if told.get(p) != Some(&now) {
-                        told.insert(p.clone(), now);
-                        hits.push(p.clone());
+                    let i = told.iter().position(|(q, k, _)| q == p && k == known);
+                    match i {
+                        // Moved away and back: say so once.
+                        Some(i) if now == *known => {
+                            told.swap_remove(i);
+                        }
+                        Some(i) if told[i].2 != now => told[i].2 = now,
+                        None if now != *known => told.push((p.clone(), *known, now)),
+                        _ => continue,
                     }
+                    hits.push(p.clone());
                 }
-                told.retain(|k, _| list.iter().any(|(p, _)| p == k));
+                told.retain(|(q, k, _)| list.iter().any(|(p, known)| p == q && known == k));
                 if !hits.is_empty() {
                     c2.lock().unwrap().extend(hits);
                     ctx.request_repaint();
@@ -579,6 +788,12 @@ impl Watcher {
         }
     }
 
+    /// As if a round of the thread had found this file changed.
+    #[cfg(test)]
+    pub fn poke(&self, p: &Path) {
+        self.changed.lock().unwrap().push(p.to_path_buf());
+    }
+
     pub fn take_changes(&self) -> Vec<PathBuf> {
         std::mem::take(&mut *self.changed.lock().unwrap())
     }
@@ -591,6 +806,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
 
     fn root(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("shirusu-state-{name}-{}", std::process::id()));
@@ -679,3 +895,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(r);
     }
 }
+
+#[cfg(test)]
+#[path = "regress_state.rs"]
+mod regress_state;

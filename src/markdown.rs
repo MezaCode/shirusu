@@ -7,10 +7,9 @@
 
 use crate::document::Document;
 use crate::mddom::percent_decode;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 /// URL scheme of translated wiki links; clicks on it are handled by the app.
 pub const NOTE_SCHEME: &str = "shirusu-note:";
@@ -103,12 +102,92 @@ pub fn front_matter(text: &str) -> (Vec<(String, String)>, &str) {
     (props, body)
 }
 
+/// The names of all files in some folders and below them. Listing takes long
+/// when a folder is large or far away: the first time it is done at once, and
+/// later on a thread, while the old list is used.
+#[derive(Clone, Default)]
+pub struct Folders(Arc<Mutex<Lists>>);
+
+#[derive(Default)]
+struct Lists {
+    names: HashMap<PathBuf, Arc<HashMap<String, PathBuf>>>,
+    /// Being listed again; true: once more after that.
+    busy: HashMap<PathBuf, bool>,
+    /// Rises when a list is new.
+    generation: u64,
+}
+
+impl Folders {
+    pub fn generation(&self) -> u64 {
+        self.0.lock().unwrap().generation
+    }
+
+    fn get(&self, root: &Path, list: bool) -> Option<Arc<HashMap<String, PathBuf>>> {
+        let mut l = self.0.lock().unwrap();
+        if !l.names.contains_key(root) {
+            if !list || l.names.len() >= MAX_INDEXES {
+                return None;
+            }
+            l.names.insert(root.to_path_buf(), Arc::new(vault_index(root)));
+        }
+        l.names.get(root).cloned()
+    }
+
+    /// Another page: lists of folders it may not need.
+    pub fn tidy(&self) {
+        let mut l = self.0.lock().unwrap();
+        if l.names.len() >= MAX_INDEXES {
+            l.names.clear();
+        }
+    }
+
+    /// List them all again, without waiting for it.
+    pub fn refresh(&self, ctx: &eframe::egui::Context) {
+        let mut l = self.0.lock().unwrap();
+        let roots: Vec<PathBuf> = l.names.keys().cloned().collect();
+        for root in roots {
+            if let Some(again) = l.busy.get_mut(&root) {
+                *again = true;
+                continue;
+            }
+            l.busy.insert(root.clone(), false);
+            let (all, ctx) = (self.0.clone(), ctx.clone());
+            std::thread::spawn(move || loop {
+                let new = vault_index(&root);
+                let mut l = all.lock().unwrap();
+                let mut changed = false;
+                if let Some(old) = l.names.get_mut(&root)
+                    && **old != new
+                {
+                    *old = Arc::new(new);
+                    l.generation += 1;
+                    changed = true;
+                }
+                let done = !l.busy.get_mut(&root).is_some_and(std::mem::take);
+                if done {
+                    l.busy.remove(&root);
+                }
+                // Not while the lock is held: the window may be waiting for it.
+                drop(l);
+                if changed {
+                    ctx.request_repaint();
+                }
+                if done {
+                    return;
+                }
+            });
+        }
+    }
+}
+
 /// Finds files next to the note, or anywhere in its Obsidian vault.
 #[derive(Clone)]
 pub struct Resolver {
     base: Option<PathBuf>,
-    /// File names by folder, shared by all notes shown on a page.
-    indexes: Rc<RefCell<HashMap<PathBuf, Rc<HashMap<String, PathBuf>>>>>,
+    /// Shared by all notes shown on a page.
+    folders: Folders,
+    /// List folders that are not known yet.
+    list: bool,
 }
 
 /// Folders listed for one page. Listing takes a while when they are large.
@@ -116,12 +195,16 @@ const MAX_INDEXES: usize = 6;
 
 impl Resolver {
     pub fn new(base: Option<&Path>) -> Self {
-        Resolver { base: base.map(Path::to_path_buf), indexes: Default::default() }
+        Resolver { base: base.map(Path::to_path_buf), folders: Folders::default(), list: true }
+    }
+
+    pub fn with(base: Option<&Path>, folders: &Folders, list: bool) -> Self {
+        Resolver { base: base.map(Path::to_path_buf), folders: folders.clone(), list }
     }
 
     /// The same for a note in another folder.
     pub fn at(&self, base: Option<&Path>) -> Self {
-        Resolver { base: base.map(Path::to_path_buf), indexes: self.indexes.clone() }
+        Resolver { base: base.map(Path::to_path_buf), folders: self.folders.clone(), list: self.list }
     }
 
     pub fn note(&mut self, target: &str, from: Option<&Path>) -> Option<PathBuf> {
@@ -129,8 +212,13 @@ impl Resolver {
         if target.is_empty() {
             return from.map(Path::to_path_buf);
         }
-        let with_ext = if Path::new(target).extension().is_some() { target.to_string() } else { format!("{target}.md") };
-        self.find(&with_ext).or_else(|| self.find(target))
+        // `Release 1.2` has no extension, although it looks like it.
+        let with_ext = format!("{target}.md");
+        if Path::new(target).extension().is_some() {
+            self.find(target).or_else(|| self.find(&with_ext))
+        } else {
+            self.find(&with_ext).or_else(|| self.find(target))
+        }
     }
 
     pub fn find(&mut self, target: &str) -> Option<PathBuf> {
@@ -142,14 +230,18 @@ impl Resolver {
         }
         let name = p.file_name()?.to_string_lossy().to_lowercase();
         let root = vault_root(&base).unwrap_or(base);
-        let mut all = self.indexes.borrow_mut();
-        if !all.contains_key(&root) {
-            if all.len() >= MAX_INDEXES {
-                return None;
-            }
-            all.insert(root.clone(), Rc::new(vault_index(&root)));
-        }
-        all.get(&root)?.get(&name).cloned()
+        self.folders.get(&root, self.list)?.get(&name).filter(|p| p.is_file()).cloned()
+    }
+
+    /// A picture, as it is written on a page.
+    pub fn picture(&mut self, target: &str) -> Option<PathBuf> {
+        let found = self.find(target).or_else(|| self.find(&percent_decode(target)));
+        // `/images/x.png` usually means the project's top folder.
+        found.or_else(|| {
+            let rel = target.strip_prefix('/')?;
+            let above = |rel: &str| self.base.as_ref()?.ancestors().take(8).map(|d| d.join(rel)).find(|p| p.is_file());
+            above(rel).or_else(|| above(&percent_decode(rel)))
+        })
     }
 }
 
@@ -213,8 +305,9 @@ pub fn link_target(url: &str, from: Option<&Path>) -> Link {
     if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
         return Link::Web(url.to_string());
     }
-    let path = match url.strip_prefix("file://") {
-        Some(p) => PathBuf::from(percent_decode(p.split('#').next().unwrap_or(""))),
+    let path = match file_url(url) {
+        Some(Some(p)) => PathBuf::from(percent_decode(p.split(['#', '?']).next().unwrap_or(""))),
+        Some(None) => return Link::Missing(url.to_string()),
         None => {
             let scheme = url.split(':').next().unwrap_or("");
             let has_scheme = url.contains(':')
@@ -232,6 +325,15 @@ pub fn link_target(url: &str, from: Option<&Path>) -> Link {
         }
     };
     if path.exists() { local(path, url) } else { Link::Missing(url.to_string()) }
+}
+
+/// The path in a `file:` address, however it is written: `file:/x`,
+/// `FILE:///x`, `file://localhost/x`. `Some(None)`: on another computer.
+pub fn file_url(url: &str) -> Option<Option<&str>> {
+    let rest = url.get(..5).filter(|s| s.eq_ignore_ascii_case("file:")).map(|_| &url[5..])?;
+    let Some(rest) = rest.strip_prefix("//") else { return Some(rest.starts_with('/').then_some(rest)) };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    Some((path.starts_with('/') && (host.is_empty() || host.eq_ignore_ascii_case("localhost"))).then_some(path))
 }
 
 fn local(path: PathBuf, url: &str) -> Link {

@@ -14,7 +14,10 @@ running.
 ## Highlights
 
 - **Matugen colours everywhere:** window, tabs, menus and code, updated live.
-- **Markdown viewer:** switch any Markdown file between plain text and a formatted view.
+- **Markdown viewer:** switch any Markdown file between plain text and a formatted view, or see both
+  side by side.
+- **Folders:** open a whole project folder in a side panel, and search or replace in all of it.
+- **Several cursors, split view, folding, macros.**
 - **Familiar:** Notepad++ style toolbar, shortcuts and line operations.
 - **Opens almost anything:** 200 languages and nearly every text encoding.
 - **Keeps your work:** unsaved tabs come back after a restart.
@@ -27,7 +30,8 @@ Shirusu uses the first of these files it finds:
 2. `~/.cache/ryoku/colors.json` (on Ryoku this already exists, so there is nothing to set up)
 3. `~/.config/matugen/generated/shirusu-colors.json`
 
-If there is none, it uses a built-in palette.
+If there is none, it uses a built-in palette. View → Settings… has a light and a dark one to choose
+instead.
 
 To set it up, copy the template from this repository:
 
@@ -56,6 +60,12 @@ right of the toolbar. Click it, or press **Ctrl+E**, to change between the two:
 - **Reading view** shows the page formatted, in a centred column. You can tick
   task boxes there, which changes `[ ]` in the text (save as usual); for any other edit, switch
   back.
+
+**Side by side** (Ctrl+Shift+E, or right-click the text or its tab) shows both at once; scrolling one
+moves the other. Ctrl+F finds words on the formatted page too.
+
+While you write, Enter goes on with a list, a task list or a quote. Ctrl+Alt+B, I and K make text
+bold, italic or a link, Ctrl+Alt+O lists the headings, and the status bar counts the words.
 
 Reading view is meant to show whatever people put in Markdown files, in your theme's colours:
 
@@ -97,24 +107,38 @@ cd shirusu
   tab, drag & drop, single window (`shirusu file` opens in the running window;
   `shirusu --new-window` for another), reload when changed on disk, banner when changed
   while you have edits, a question before replacing a version you have not seen, atomic
-  saves that keep file permissions.
+  saves that keep file permissions. Files only the administrator may change can be saved with the
+  administrator password.
+- **Folder panel:** File → Open Folder… (Ctrl+Shift+O), `shirusu some/folder`, or drop a
+  folder on the window. Click a file to open it in a tab; right-click to create, rename or trash.
+  It shows the current file, and can leave out what `.gitignore` names. Ctrl+P opens a file by
+  part of its name.
+- **Find in files** (Ctrl+Shift+F): in the folder, the open tabs or this file. Replacing shows first
+  what each line would become. Open files change in their tabs; the others are changed on disk, and
+  one button takes that back.
+- **Large files and logs:** files of many megabytes load in the background. View → Follow the End of
+  the File shows new lines of a log as they are written.
 - **Encodings:** auto-detects UTF-8, UTF-8 BOM, UTF-16 LE/BE (with or without BOM) and
   every legacy charset browsers know (Windows code pages, ISO-8859-x, KOI8, Shift_JIS,
   EUC-JP, ISO-2022-JP, GBK, GB18030, Big5, EUC-KR, Mac…). Convert to, or reopen with, any of
   them. Refuses to save characters the chosen encoding cannot store.
 - **Line endings:** detects CRLF / LF / CR (and mixed) and keeps or converts them.
 - **Languages:** 200 grammars (Sublime syntaxes via syntect + bat's set), detected by
-  file name, extension or `#!` line. Highlighting is incremental and time-budgeted, so
+  file name, extension or `#!` line, including Docker and Podman files (`Dockerfile.*`,
+  `Containerfile`, `.dockerignore`, Quadlet units). Highlighting is incremental and time-budgeted, so
   it never blocks typing.
+- **Indentation** follows each file, `.editorconfig` and the needs of Makefiles.
 - **Editing:** undo/redo with word grouping, smart Home, auto-indent, Tab/Shift+Tab
   block indent, overwrite mode, word wrap, whitespace view, indent guides, bracket
-  matching, smart highlight of the selected word, copy/cut whole line without a
+  matching and closing, smart highlight of the selected word, several cursors, column
+  selection (Alt+drag), folding, bookmarks, marks at changed lines, macros, copy/cut whole line without a
   selection, control characters shown as `NUL`/`ESC` badges.
 - **Notepad++ operations:** duplicate / delete / move lines, toggle comment, case
   conversion, sort (asc / desc / numeric), reverse, remove duplicates, remove empty
   lines, join lines, trim trailing whitespace, tabs ↔ spaces.
 - **Search:** floating find/replace bar with case, whole-word and regex (with `$1`
-  groups and `\n` / `\t` in the replacement), live match count, replace all as a
+  groups and `\n` / `\t` in the replacement), only in the selection, earlier searches (↑/↓),
+  a list of all matches, live match count, replace all as a
   single undo step.
 - **Toolbar** under the menus in Notepad++'s order: New, Open, Save, Save All, Close,
   Close All · Cut, Copy, Paste · Undo, Redo · Find, Replace · Zoom, Word wrap, Show
@@ -143,7 +167,10 @@ cd shirusu
 - **Modern UI:** command palette (Ctrl+Shift+P) for every command and open tab,
   language picker, go to line, clickable status bar (encoding, EOL, indent, language,
   zoom), toasts, Ctrl+wheel zoom.
-- **Fonts** come from fontconfig (`monospace`, `sans-serif`); CJK fonts load only when a
+- **Split view:** two files, or two places of one file, side by side.
+- **Without a mouse:** F10 goes to the menus, Shift+F10 opens the menu of the text, F6 goes from part
+  to part. Screen readers are told the text and the names of all buttons. Small windows work.
+- **Fonts** come from fontconfig (`monospace`, `sans-serif`), or choose one in the settings; CJK fonts load only when a
   file needs them.
 
 ## Shortcuts (Notepad++ compatible)
@@ -151,6 +178,8 @@ cd shirusu
 | | |
 |---|---|
 | Ctrl+N / O / S | New / Open / Save |
+| Ctrl+Shift+O / Ctrl+B | Open folder / Show or hide the folder panel |
+| Ctrl+P / Ctrl+Shift+F | Open file by name / Find in files |
 | Ctrl+Alt+S / Ctrl+Shift+S | Save As / Save All |
 | Ctrl+W / Ctrl+Shift+T | Close tab / Reopen closed |
 | Ctrl+Tab, Ctrl+PgUp/PgDn | Switch tabs |
@@ -164,16 +193,36 @@ cd shirusu
 | Ctrl+F / Ctrl+H | Find / Replace |
 | F3 / Shift+F3 | Next / previous match |
 | Ctrl+G | Go to line (`line` or `line:col`) |
+| Ctrl+Alt+D, Ctrl+Alt+↑/↓, Alt+click | More cursors: next match, above/below, anywhere |
+| Ctrl+F2, F2 / Shift+F2 | Bookmark, next / previous |
+| Ctrl+Alt+F, Alt+1 / Ctrl+Alt+1 | Fold here, fold / unfold all |
+| Ctrl+Alt+V / F8 | Split view / Go to the other side |
+| Ctrl+Shift+R / Ctrl+Alt+R | Record / play a macro |
+| F10, Shift+F10, F6 | Menus, menu of the text, next part of the window |
+| Ctrl+, | Settings |
 | Ctrl+Shift+P | Command palette |
 | Ctrl+Shift+G | Change language |
 | Alt+Z | Word wrap |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Zoom |
 | Ctrl+Alt+Shift+B or Alt+Shift+F | Beautify (selection or whole file) |
-| Ctrl+E | Markdown: switch Plain text / Reading view |
+| Ctrl+E / Ctrl+Shift+E | Markdown: Plain text or Reading view / Side by side |
+| Ctrl+Alt+B / I / K / O | Markdown: bold / italic / link / headings |
+
+All of them can be changed in the settings.
+
+## In the terminal
+
+```sh
+shirusu notes.txt:42        # at line 42 (also notes.txt:42:7 and +42 notes.txt)
+dmesg | shirusu -           # what is piped in
+git config --global core.editor "shirusu --wait"   # commit messages
+```
+
+With `--wait` the command ends when you close the file's tab.
 
 ## Settings
 
-View → Open Settings File opens `~/.config/shirusu/settings.json` in a tab; saving it applies
+View → Settings… (Ctrl+,) has the font, sizes, colours, indentation and shortcuts. View → Open Settings File opens `~/.config/shirusu/settings.json` in a tab; saving it applies
 it immediately.
 
 Choose a formatter per language (the language names are the ones in the Language menu;
@@ -189,7 +238,8 @@ Choose a formatter per language (the language names are the ones in the Language
 ## Development
 
 ```sh
-cargo test                                    # unit + headless UI tests
+cargo test -- --skip regress --skip feat_     # the quick tests
+cargo nextest run                             # all of them: many need a process of their own
 SHIRUSU_SAMPLE=src/app.rs SHIRUSU_SHOTS=/tmp \
   cargo test screenshots -- --ignored         # render UI screenshots to PNG
 SHIRUSU_DEBUG_FRAMES=1 shirusu                # print why and how long each frame ran
@@ -197,10 +247,15 @@ SHIRUSU_FMT_CORPUS=~/code:~/other \
   cargo test corpus -- --ignored --nocapture  # check the beautifiers on real files
 ```
 
+`cargo nextest` is [a tool of its own](https://nexte.st). A few tests need `setfacl`, or a system that lets
+users make their own namespaces (`unshare`).
+
 ## Not yet
 
-Multiple cursors / column (Alt) selection, find in files, macros, split view, code
-folding, minimap, printing, plugins.
+Minimap, printing, a terminal, language servers, plugins.
+
+Hebrew, Arabic and other right-to-left text is shown, but the cursor and clicks are not at the
+right letters in it yet.
 
 ## Credits
 

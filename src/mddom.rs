@@ -10,7 +10,7 @@
 use crate::markdown::{NOTE_SCHEME, front_matter, limit_nesting};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Marks the source of an `![[embed]]`.
@@ -110,35 +110,69 @@ fn outside_code(line: &str, mut f: impl FnMut(&str) -> String) -> String {
     out
 }
 
+pub fn options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_HEADING_ATTRIBUTES
+        | Options::ENABLE_MATH
+        | Options::ENABLE_DEFINITION_LIST
+        | Options::ENABLE_WIKILINKS
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Code {
+    No,
+    Fenced,
+    Indented,
+}
+
+/// Which lines are code. The parser itself has to say: that depends on the
+/// lists and quotes around it.
+fn code_lines(lines: &[&str]) -> Vec<Code> {
+    let mut code = vec![Code::No; lines.len()];
+    if !lines.iter().any(|l| l.contains("```") || l.contains("~~~") || l.contains("    ") || l.contains('\t')) {
+        return code;
+    }
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(lines.len());
+    for l in lines {
+        starts.push(text.len());
+        text.push_str(&limit_nesting(l));
+        text.push('\n');
+    }
+    for (e, at) in Parser::new_ext(&text, options()).into_offset_iter() {
+        if let Event::Start(Tag::CodeBlock(kind)) = e {
+            let from = starts.partition_point(|&s| s <= at.start).saturating_sub(1);
+            let to = starts.partition_point(|&s| s < at.end);
+            let kind = if matches!(kind, pulldown_cmark::CodeBlockKind::Fenced(_)) { Code::Fenced } else { Code::Indented };
+            code[from..to.max(from)].fill(kind);
+        }
+    }
+    code
+}
+
 /// Syntax that has to be rewritten before the Markdown parser sees it. Also
 /// returns where the text of each source line starts in the result.
 fn prepare(body: &str) -> (String, Vec<usize>) {
     let mut starts = Vec::new();
     let mut out = String::with_capacity(body.len() + 256);
-    let mut fence: Option<(char, usize)> = None;
+    let mut lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let mut code = code_lines(&lines);
+    // Where the current comment began, and how often it moved the code.
+    let (mut began, mut moved) = (0, 0);
     let mut in_comment = false;
     let mut in_math = false;
     let mut boxes = 0;
     let mut notes: Vec<String> = Vec::new();
     // A comment that is never closed is not a comment: show it.
     let last_mark = body.split('\n').enumerate().filter(|(_, l)| l.contains("%%")).map(|(i, _)| i).last().unwrap_or(0);
-    for (number, line) in body.split('\n').enumerate() {
+    for number in 0..lines.len() {
         starts.push(out.len());
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let t = line.trim_start_matches([' ', '\t', '>']);
-        let mark = t.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let run = mark.map_or(0, |m| t.chars().take_while(|&c| c == m).count());
-        if let Some((c, n)) = fence {
-            out.push_str(line);
-            out.push('\n');
-            if mark == Some(c) && run >= n && t[run..].trim().is_empty() {
-                fence = None;
-            }
-            continue;
-        }
-        if run >= 3 && !in_comment && !(mark == Some('`') && t[run..].contains('`')) {
-            fence = mark.map(|m| (m, run));
-            out.push_str(line);
+        let line = lines[number];
+        if code[number] != Code::No && !in_comment && !in_math {
+            out.push_str(&if code[number] == Code::Fenced { line.to_string() } else { limit_nesting(line) });
             out.push('\n');
             continue;
         }
@@ -147,6 +181,15 @@ fn prepare(body: &str) -> (String, Vec<usize>) {
         if in_comment {
             match line.find("%%") {
                 Some(p) => {
+                    // A ``` in the comment starts no code after it.
+                    let hidden = &lines[began..=number];
+                    let opens = |l: &&str| l.contains("```") || l.contains("~~~") || l.contains('<');
+                    if hidden.iter().any(opens) && moved < 50 {
+                        lines[began..number].fill("");
+                        lines[number] = &lines[number][p + 2..];
+                        code = code_lines(&lines);
+                        moved += 1;
+                    }
                     line = line[p + 2..].to_string();
                     in_comment = false;
                 }
@@ -202,18 +245,13 @@ fn prepare(body: &str) -> (String, Vec<usize>) {
             let marks = t.matches("%%").count();
             if marks == 1 && last_mark > number {
                 in_comment = true;
+                began = number;
                 continue;
             }
             if marks == 2 && t.len() >= 4 && t.ends_with("%%") {
                 out.push('\n');
                 continue;
             }
-        }
-        if line.starts_with("    ") || line.starts_with('\t') {
-            // Possibly indented code: leave it alone.
-            out.push_str(&line);
-            out.push('\n');
-            continue;
         }
         let line = outside_code(&line, |s| {
             let mut s = s.to_string();
@@ -267,7 +305,7 @@ fn prepare(body: &str) -> (String, Vec<usize>) {
 
 /// Where the ` ` or `x` of a task (`- [ ] text`) is in its line.
 pub fn task_mark(line: &str) -> Option<usize> {
-    let c = regex!(r"^[\s>]*(?:(?:[-*+]|\d{1,9}[.)])\s+)+\[([ xX])\]").captures(line)?;
+    let c = regex!(r"^[\s>]*(?:(?::|\[\^[^\]]+\]:)\s+)?(?:(?:[-*+]|\d{1,9}[.)])\s+)+\[([ xX])\]").captures(line)?;
     Some(line[..c.get(1)?.start()].chars().count())
 }
 
@@ -277,6 +315,11 @@ pub fn escape(s: &str) -> String {
 
 /// The whole document as a tree.
 pub fn parse(text: &str) -> Vec<Node> {
+    parse_page(text, false)
+}
+
+/// The same; with `lines`, blocks know their line in the text: `x-src`.
+pub fn parse_page(text: &str, lines: bool) -> Vec<Node> {
     let (props, body) = front_matter(text);
     let mut nodes = Vec::new();
     if !props.is_empty() {
@@ -297,15 +340,23 @@ pub fn parse(text: &str) -> Vec<Node> {
         use std::hash::{BuildHasher, Hasher};
         format!("{:016x}-", std::collections::hash_map::RandomState::new().build_hasher().finish())
     };
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_HEADING_ATTRIBUTES
-        | Options::ENABLE_MATH
-        | Options::ENABLE_DEFINITION_LIST
-        | Options::ENABLE_WIKILINKS;
-    let events = Parser::new_ext(&src, options).into_offset_iter().map(|(e, at)| match e {
+    // Whether each part that is open is a quote.
+    let mut open: Vec<bool> = Vec::new();
+    let marked = Parser::new_ext(&src, options()).into_offset_iter().flat_map(|(e, at)| {
+        // Also rows and what is in a quote: they may be long.
+        let outside = open.last().is_none_or(|q| *q) || matches!(e, Event::Start(Tag::Item | Tag::TableRow));
+        match &e {
+            Event::Start(t) => open.push(matches!(t, Tag::BlockQuote(_))),
+            Event::End(_) => drop(open.pop()),
+            _ => {}
+        }
+        let line = starts.partition_point(|&s| s <= at.start).saturating_sub(1);
+        // A comment: it is not part of the page.
+        let mark = (lines && outside && line + 1 < starts.len() && matches!(e, Event::Start(_) | Event::Rule))
+            .then(|| (Event::Html(format!("<!--{secret}{}-->\n", skipped + line).into()), at.clone()));
+        mark.into_iter().chain([(e, at)])
+    });
+    let events = marked.map(|(e, at)| match e {
         Event::TaskListMarker(on) => {
             let line = starts.partition_point(|&s| s <= at.start).saturating_sub(1);
             let on = if on { " checked" } else { "" };
@@ -313,17 +364,19 @@ pub fn parse(text: &str) -> Vec<Node> {
             let line = if line + 1 < starts.len() { format!(" x-line=\"{secret}{}\"", skipped + line) } else { String::new() };
             Event::InlineHtml(format!("<input type=\"checkbox\"{line}{on}>").into())
         }
+        Event::Start(Tag::Strikethrough) if lowered(&src, &at) => Event::InlineHtml("<sub>".into()),
+        Event::End(pulldown_cmark::TagEnd::Strikethrough) if lowered(&src, &at) => Event::InlineHtml("</sub>".into()),
         Event::InlineMath(m) => Event::InlineHtml(format!("<x-math>{}</x-math>", escape(m.trim_matches('`'))).into()),
         Event::DisplayMath(m) => Event::InlineHtml(format!("<x-dmath>{}</x-dmath>", escape(&m)).into()),
         Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, id, .. }) => Event::Start(Tag::Link {
             link_type: LinkType::Inline,
-            dest_url: format!("{NOTE_SCHEME}{dest_url}").into(),
+            dest_url: format!("{NOTE_SCHEME}{}", wiki(&dest_url)).into(),
             title: "".into(),
             id,
         }),
         Event::Start(Tag::Image { link_type: LinkType::WikiLink { .. }, dest_url, id, .. }) => Event::Start(Tag::Image {
             link_type: LinkType::Inline,
-            dest_url: format!("{EMBED_SCHEME}{dest_url}").into(),
+            dest_url: format!("{EMBED_SCHEME}{}", wiki(&dest_url)).into(),
             title: "".into(),
             id,
         }),
@@ -331,10 +384,28 @@ pub fn parse(text: &str) -> Vec<Node> {
     });
     let mut html = String::with_capacity(src.len() * 3 / 2);
     pulldown_cmark::html::push_html(&mut html, events);
-    let mut found = parse_html(&html);
+    let mut found = parse_marked(&html, &secret);
     own_lines(&mut found, &secret);
     nodes.extend(found);
     finish(nodes)
+}
+
+/// `**H**~2~`: one sign, right after a letter or other formatting. The parser takes it for struck text.
+fn lowered(src: &str, at: &std::ops::Range<usize>) -> bool {
+    let before = src[..at.start].chars().last();
+    // `*`, `_` and `>` may also begin something: then there is no letter before them.
+    let open = src[..at.start].trim_end_matches(['*', '_']);
+    let after = match open.chars().last() {
+        Some('>') => regex!(r"</[A-Za-z][^<>]*>$").is_match(open),
+        Some(c) => c.is_alphanumeric() || "`)]^~".contains(c),
+        None => false,
+    };
+    after && before.is_some() && regex!(r"^~[\p{L}\p{N}+-]{1,40}~$").is_match(&src[at.clone()])
+}
+
+/// In a table `[[note\|text]]` has a backslash that is for the table only.
+fn wiki(target: &str) -> &str {
+    target.strip_suffix('\\').unwrap_or(target)
 }
 
 /// Keeps only the task lines that `parse` wrote.
@@ -342,7 +413,7 @@ fn own_lines(nodes: &mut [Node], secret: &str) {
     for n in nodes {
         if let Node::El(e) = n {
             e.attrs.retain_mut(|(k, v)| {
-                if k != "x-line" {
+                if k != "x-line" && k != "x-src" {
                     return true;
                 }
                 match v.strip_prefix(secret).map(str::to_string) {
@@ -387,6 +458,12 @@ pub fn is_block(n: &Node) -> bool {
 }
 
 pub fn parse_html(s: &str) -> Vec<Node> {
+    parse_marked(s, "")
+}
+
+/// A comment that starts with `secret` names the line of the next element.
+fn parse_marked(s: &str, secret: &str) -> Vec<Node> {
+    let mut mark: Option<String> = None;
     let mut root = El::default();
     let mut stack: Vec<El> = Vec::new();
     let mut i = 0;
@@ -417,6 +494,11 @@ pub fn parse_html(s: &str) -> Vec<Node> {
             continue;
         }
         if let Some(c) = rest.strip_prefix("<!--") {
+            if let Some((line, _)) = c.split_once("-->").filter(|(l, _)| !secret.is_empty() && l.starts_with(secret)) {
+                mark = Some(line.to_string());
+                i += line.len() + 8; // With the line break.
+                continue;
+            }
             i += c.find("-->").map_or(rest.len(), |e| e + 7);
             continue;
         }
@@ -478,7 +560,10 @@ pub fn parse_html(s: &str) -> Vec<Node> {
                 }
             }
         }
-        let e = El { tag: name.clone(), attrs, kids: Vec::new() };
+        let mut e = El { tag: name.clone(), attrs, kids: Vec::new() };
+        if let Some(line) = mark.take() {
+            e.set("x-src", line);
+        }
         if VOID.contains(&name.as_str()) || s[..i].ends_with("/>") && !BLOCK.contains(&name.as_str()) {
             stack.last_mut().unwrap_or(&mut root).kids.push(Node::El(e));
         } else if stack.len() < MAX_DEPTH {
@@ -649,7 +734,11 @@ fn finish(nodes: Vec<Node>) -> Vec<Node> {
     let mut notes = Vec::new();
     take_footnotes(&mut nodes, &mut notes);
     if !notes.is_empty() {
-        nodes.push(Node::El(El::new("hr")));
+        sort_footnotes(&mut nodes, &mut notes);
+        let mut line = El::new("hr");
+        // Not one of the text.
+        line.set("class", "x-notes");
+        nodes.push(Node::El(line));
         nodes.append(&mut notes);
     }
     // Names for headings, and a table of contents where one is asked for.
@@ -658,6 +747,75 @@ fn finish(nodes: Vec<Node>) -> Vec<Node> {
     name_headings(&mut nodes, &mut used, &mut toc);
     fill_toc(&mut nodes, &mut Some(toc));
     nodes
+}
+
+/// The names of the footnotes that are referred to, in the order of the text,
+/// then those that these refer to. `notes`: where they are.
+pub fn used_footnotes(nodes: &[Node], notes: &[Node]) -> Vec<String> {
+    fn walk(nodes: &[Node], seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        for e in nodes.iter().filter_map(Node::el) {
+            if e.has_class("footnote-reference")
+                && let Some(h) = e.kids.first().and_then(Node::el).and_then(|a| a.attr("href"))
+            {
+                let h = percent_decode(h.trim_start_matches('#'));
+                if seen.insert(h.clone()) {
+                    out.push(h);
+                }
+            }
+            walk(&e.kids, seen, out);
+        }
+    }
+    let there: HashMap<&str, &Node> = notes.iter().filter(|n| is_footnote(n)).filter_map(|n| Some((n.el()?.attr("id")?, n))).collect();
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    walk(nodes, &mut seen, &mut out);
+    let mut i = 0;
+    while i < out.len() {
+        if let Some(n) = there.get(out[i].as_str()) {
+            walk(std::slice::from_ref(*n), &mut seen, &mut out);
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn is_footnote(n: &Node) -> bool {
+    n.el().is_some_and(|e| e.has_class("footnote-definition"))
+}
+
+/// Number them in the order of the text, whereever they are written. Those
+/// nobody refers to come last.
+fn sort_footnotes(nodes: &mut [Node], notes: &mut [Node]) {
+    let order = used_footnotes(nodes, notes);
+    let mut numbers = HashMap::new();
+    let all = order.into_iter().chain(notes.iter().filter_map(|n| n.el()?.attr("id").map(str::to_string)));
+    for id in all {
+        let next = numbers.len() + 1;
+        numbers.entry(id).or_insert(next);
+    }
+    number_notes(nodes, &numbers);
+    number_notes(notes, &numbers);
+    notes.sort_by_key(|n| n.el().and_then(|e| numbers.get(e.attr("id")?)).copied());
+}
+
+fn number_notes(nodes: &mut [Node], numbers: &HashMap<String, usize>) {
+    for n in nodes {
+        let Node::El(e) = n else { continue };
+        if e.has_class("footnote-reference") {
+            if let Some(Node::El(a)) = e.kids.first_mut()
+                && let Some(n) = a.attr("href").and_then(|h| numbers.get(&percent_decode(h.trim_start_matches('#'))))
+            {
+                a.kids = vec![Node::Text(n.to_string())];
+            }
+            continue;
+        }
+        if e.has_class("footnote-definition") {
+            let n = e.attr("id").and_then(|i| numbers.get(i)).copied();
+            if let (Some(n), Some(Node::El(l))) = (n, e.kids.first_mut()) {
+                l.kids = vec![Node::Text(n.to_string())];
+            }
+        }
+        number_notes(&mut e.kids, numbers);
+    }
 }
 
 fn take_footnotes(nodes: &mut Vec<Node>, notes: &mut Vec<Node>) {
@@ -677,13 +835,23 @@ fn name_headings(nodes: &mut [Node], used: &mut HashMap<String, usize>, toc: &mu
     for n in nodes {
         let Node::El(e) = n else { continue };
         if let Some(level) = heading_level(&e.tag) {
-            let text = text_of(&e.kids).split_whitespace().collect::<Vec<_>>().join(" ");
-            if e.attr("id").is_none() {
+            fn words(nodes: &[Node]) -> String {
+                nodes.iter().map(|n| match n {
+                    Node::El(e) if e.has_class("footnote-reference") => String::new(),
+                    Node::El(e) if matches!(e.tag.as_str(), "br" | "img") => format!("{} ", n.text()),
+                    Node::El(e) => words(&e.kids),
+                    n => n.text(),
+                }).collect()
+            }
+            let text = words(&e.kids).split_whitespace().collect::<Vec<_>>().join(" ");
+            // A name below it (`^abc`) is one more, not in place of its own.
+            let named = e.attr("id").is_some_and(|i| i.starts_with('^')) && e.attr("name").is_none();
+            if e.attr("id").is_none() || named {
                 let base = slug(&text);
                 let n = used.entry(base.clone()).or_insert(0);
                 let id = if *n == 0 { base } else { format!("{base}-{n}") };
                 *n += 1;
-                e.set("id", id);
+                e.set(if named { "name" } else { "id" }, id);
             }
             toc.push((level, text, e.attr("id").unwrap_or("").to_string()));
         } else {
@@ -726,14 +894,32 @@ fn rewrite(nodes: Vec<Node>, literal: bool) -> Vec<Node> {
     for n in nodes {
         match n {
             Node::Text(t) if literal => out.push(Node::Text(t)),
-            Node::Text(t) => rewrite_text(&t, &mut out),
+            Node::Text(mut t) => {
+                // Lowered or raised after something bold, a link and the like.
+                if after_letter(&out)
+                    && let Some(m) = regex!(r"^~[\p{L}\p{N}+-]{1,40}~").find(&t)
+                {
+                    let mut e = El::new("sub");
+                    e.kids = vec![Node::Text(m.as_str().trim_matches('~').to_string())];
+                    let end = m.end();
+                    out.push(Node::El(e));
+                    t.drain(..end);
+                }
+                if after_letter(&out)
+                    && let Some(end) = raised(&t)
+                {
+                    out.push(sup(&t[..end]));
+                    t.drain(..end);
+                }
+                rewrite_text(&t, &mut out);
+            }
             Node::El(mut e) => {
                 let lit = literal || matches!(e.tag.as_str(), "code" | "pre" | "x-math" | "x-dmath" | "a" | "samp" | "kbd" | "textarea");
                 e.kids = rewrite(std::mem::take(&mut e.kids), lit);
                 if !lit {
                     e.kids = marks(std::mem::take(&mut e.kids));
                 }
-                out.push(Node::El(match e.tag.as_str() {
+                let done = Node::El(match e.tag.as_str() {
                     "a" => wiki_label(e),
                     "img" => image(e),
                     "picture" => picture(e),
@@ -743,14 +929,145 @@ fn rewrite(nodes: Vec<Node>, literal: bool) -> Vec<Node> {
                         table(e, &mut out);
                         continue;
                     }
-                    "p" => paragraph(e),
+                    "p" => {
+                        let e = paragraph(e);
+                        // A name alone is that of the block before it.
+                        if e.attr("id").is_some_and(|i| i.starts_with('^'))
+                            && e.kids.iter().all(Node::is_blank)
+                            && let Some(Node::El(b)) = out.iter_mut().rev().find(|n| !n.is_blank())
+                            && b.attr("id").is_none()
+                        {
+                            b.set("id", e.attr("id").unwrap_or_default());
+                            continue;
+                        }
+                        e
+                    }
+                    "li" => item(e),
                     "div" if e.has_class("footnote-definition") => footnote(e),
                     _ => e,
-                }));
+                });
+                out.push(done);
             }
         }
     }
     out
+}
+
+/// Whether something formatted that ends with a letter or bracket comes before.
+fn after_letter(out: &[Node]) -> bool {
+    let last = out.last().filter(|n| n.el().is_some()).and_then(|n| text_of(std::slice::from_ref(n)).chars().last());
+    last.is_some_and(|c| c.is_alphanumeric() || ")]".contains(c))
+}
+
+/// `^…^` at the start of the text: where it ends. `x^2+y^2` is a sum, nothing raised.
+fn raised(t: &str) -> Option<usize> {
+    let end = regex!(r"^\^[^\^\s]{1,40}\^").find(t)?.end();
+    (!t[end..].starts_with(char::is_alphanumeric)).then_some(end)
+}
+
+fn sup(t: &str) -> Node {
+    let mut e = El::new("sup");
+    e.kids = vec![Node::Text(t.trim_matches('^').to_string())];
+    Node::El(e)
+}
+
+/// Each letter of the page with what it is in, but for bold and italic.
+pub fn frame(text: &str) -> Vec<(char, u64)> {
+    use std::hash::{Hash, Hasher};
+    fn walk(n: &Node, at: u64, out: &mut Vec<(char, u64)>) {
+        match n {
+            Node::Text(t) => out.extend(t.chars().filter(|c| !c.is_whitespace()).map(|c| (c, at))),
+            Node::El(e) => {
+                let mut h = std::hash::DefaultHasher::new();
+                if !matches!(e.tag.as_str(), "strong" | "b" | "em" | "i") {
+                    (at, &e.tag, &e.attrs).hash(&mut h);
+                }
+                let to = if matches!(e.tag.as_str(), "strong" | "b" | "em" | "i") { at } else { h.finish() };
+                e.kids.iter().for_each(|k| walk(k, to, out));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    parse(text).iter().for_each(|n| walk(n, 0, &mut out));
+    out
+}
+
+/// The names of all links and notes (`^name`) the page has a definition for,
+/// as the parser finds them: in quotes and lists, over two lines, not in code.
+pub fn defined(text: &str) -> Vec<String> {
+    // Without this there is none, and nothing has to be read.
+    if !text.contains("]:") {
+        return Vec::new();
+    }
+    let (src, _) = prepare(front_matter(text).1);
+    let parser = Parser::new_ext(&src, options());
+    let mut out: Vec<String> = parser.reference_definitions().iter().map(|(n, _)| n.to_string()).collect();
+    if src.contains("[^") {
+        out.extend(parser.filter_map(|e| match e {
+            Event::Start(Tag::FootnoteDefinition(n)) if !n.starts_with("shirusu-inline-") => Some(format!("^{n}")),
+            _ => None,
+        }));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// What a text without formatting has in it that only works as a whole: tags,
+/// addresses, emoji; and (true) names that are not shown.
+pub fn known(t: &str, callout: bool, ends: bool) -> Vec<(usize, usize, bool)> {
+    let mut out = Vec::new();
+    if callout && let Some(m) = regex!(r"^\s*\[!([\w -]+)(?:\|[^\]]*)?\]([+-]?)").find(t) {
+        out.push((0, m.end(), true));
+    }
+    if t.trim().eq_ignore_ascii_case("[toc]") {
+        return vec![(0, t.len(), true)];
+    }
+    let find = regex!(
+        r"(?x) (?P<url> \b(?:https?://|www\.)[^\s<>]+ ) | (?P<mail> \b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b ) | (?P<tag> (?:^|[\s(])\#[\p{L}_][\w/-]* )
+          | (?P<sup> [\p{L}\p{N})\]]+ \^[^\^\s]{1,40}\^ ) | (?P<emoji> :[a-zA-Z0-9_+-]+: )"
+    );
+    for c in find.captures_iter(t) {
+        let m = c.get(0).unwrap();
+        let (mut start, mut end) = (m.start(), m.end());
+        if c.name("tag").is_some() {
+            start += t[start..].find('#').unwrap_or(0);
+        } else if c.name("emoji").is_some() {
+            if emojis::get_by_shortcode(m.as_str().trim_matches(':')).is_none() {
+                continue;
+            }
+        } else if c.name("url").is_some() {
+            end = start + address(&t[start..end], t[..start].matches("==").count() % 2 == 1).len();
+        }
+        if start < end {
+            out.push((start, end, false));
+        }
+    }
+    if ends && let Some(m) = regex!(r"(?:^|\s)\^([A-Za-z0-9-]+)\s*$").find(t) {
+        out.retain(|o| o.1 <= m.start());
+        out.push((m.start(), t.len(), true));
+    }
+    out
+}
+
+/// Punctuation after a web address is not part of it.
+/// `marked`: it is in a highlight, which may end with it.
+fn address(t: &str, marked: bool) -> &str {
+    let ends = |i: &usize| !t[i + 2..].starts_with(|c: char| c == '=' || c.is_alphanumeric());
+    let mut t = match t.match_indices("==").map(|m| m.0).find(ends) {
+        Some(i) if marked => &t[..i],
+        _ => t,
+    };
+    let (mut closing, opening) = (t.matches(')').count(), t.matches('(').count());
+    while let Some(l) = t.chars().last() {
+        let unbalanced = l == ')' && closing > opening;
+        closing -= usize::from(unbalanced);
+        if !unbalanced && !".,;:!?'\"*_~]}".contains(l) {
+            break;
+        }
+        t = &t[..t.len() - l.len_utf8()];
+    }
+    t
 }
 
 /// Bare links, `:emoji:` names and #tags in plain text.
@@ -766,17 +1083,23 @@ fn rewrite_text(t: &str, out: &mut Vec<Node>) {
     }
     let find = regex!(
         r"(?x) (?P<url> \b(?:https?://|www\.)[^\s<>]+ ) | (?P<mail> \b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b ) | (?P<tag> (?:^|[\s(])\#[\p{L}_][\w/-]* )
-          | (?P<sub> [\p{L}\p{N})\]] ~[^~\s]{1,40}~ ) | (?P<sup> [\p{L}\p{N})\]] \^[^\^\s]{1,40}\^ )"
+          | (?P<sub> [\p{L}\p{N})\]] ~[\p{L}\p{N}+-]{1,40}~ ) | (?P<sup> [\p{L}\p{N})\]] \^[^\^\s]{1,40}\^ )"
     );
     let mut last = 0;
     for c in find.captures_iter(&t) {
         let m = c.get(0).unwrap();
+        if m.start() < last {
+            continue;
+        }
         let (mut start, mut end) = (m.start(), m.end());
         let mut e;
         if c.name("tag").is_some() {
             start += t[start..].find('#').unwrap_or(0);
             e = El::new("x-tag");
         } else if c.name("sub").is_some() || c.name("sup").is_some() {
+            if c.name("sup").is_some() && t[end..].chars().next().is_some_and(char::is_alphanumeric) {
+                continue;
+            }
             // `H~2~O` and `x^2^`: the character before belongs to the text.
             start += t[start..].chars().next().map_or(0, char::len_utf8);
             e = El::new(if c.name("sub").is_some() { "sub" } else { "sup" });
@@ -784,22 +1107,17 @@ fn rewrite_text(t: &str, out: &mut Vec<Node>) {
             e.kids = vec![Node::Text(t[start + 1..end - 1].to_string())];
             out.push(Node::El(e));
             last = end;
+            // `SO~4~^2-^`
+            if let Some(n) = raised(&t[last..]) {
+                out.push(sup(&t[last..last + n]));
+                last += n;
+            }
             continue;
         } else {
             e = El::new("a");
             if c.name("url").is_some() {
-                // Punctuation after a link is not part of it.
-                let count = |c: char| t[start..end].matches(c).count();
-                let (mut closing, opening) = (count(')'), count('('));
-                while let Some(l) = t[start..end].chars().last() {
-                    let unbalanced = l == ')' && closing > opening;
-                    closing -= usize::from(unbalanced);
-                    if unbalanced || ".,;:!?'\"*_~]}".contains(l) {
-                        end -= l.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
+                let before = out.iter().map(|n| if let Node::Text(t) = n { t.matches("==").count() } else { 0 }).sum::<usize>();
+                end = start + address(&t[start..end], (before + t[last..start].matches("==").count()) % 2 == 1).len();
                 let u = &t[start..end];
                 e.set("href", if u.starts_with("www.") { format!("https://{u}") } else { u.to_string() });
             } else {
@@ -830,15 +1148,22 @@ fn marks(nodes: Vec<Node>) -> Vec<Node> {
         Delim { opens: bool, closes: bool },
     }
     let mut parts = Vec::new();
+    // What stands before, also in something bold and the like.
+    let mut before = ' ';
     for n in nodes {
+        let last = match &n {
+            Node::Text(t) => t.chars().last(),
+            // A picture has no text, but it is there.
+            Node::El(e) if e.tag == "br" => Some('\n'),
+            Node::El(_) => Some(text_of(std::slice::from_ref(&n)).chars().last().unwrap_or('x')),
+        };
         match n {
             Node::Text(t) if t.contains("==") => {
                 let mut rest = t.as_str();
-                let mut before = ' ';
                 while let Some(p) = rest.find("==") {
                     let run = rest[p..].bytes().take_while(|&b| b == b'=').count();
                     let after = rest[p + run..].chars().next();
-                    let prev = rest[..p].chars().last().unwrap_or(if parts.is_empty() { ' ' } else { before });
+                    let prev = rest[..p].chars().last().unwrap_or(before);
                     if p > 0 {
                         parts.push(P::N(Node::Text(rest[..p].to_string())));
                     }
@@ -856,6 +1181,7 @@ fn marks(nodes: Vec<Node>) -> Vec<Node> {
             }
             n => parts.push(P::N(n)),
         }
+        before = last.unwrap_or(before);
     }
     let mut out: Vec<Node> = Vec::new();
     let mut open: Option<usize> = None;
@@ -1047,6 +1373,19 @@ fn paragraph(mut e: El) -> El {
     e
 }
 
+/// `^name` at the end of the text of an item, before the items in it.
+fn item(mut e: El) -> El {
+    let end = e.kids.iter().position(is_block).unwrap_or(e.kids.len());
+    if let Some(Node::Text(t)) = e.kids[..end].iter_mut().rev().find(|k| !k.is_blank()) {
+        let id = regex!(r"\s\^([A-Za-z0-9-]+)\s*$").captures(t).map(|c| (c[1].to_string(), c.get(0).unwrap().start()));
+        if let Some((id, at)) = id {
+            t.truncate(at);
+            e.set("id", format!("^{id}"));
+        }
+    }
+    e
+}
+
 /// `<sup>1</sup><p>text</p>` → a numbered item with a way back.
 fn footnote(mut e: El) -> El {
     e.kids.retain(|k| !k.is_blank());
@@ -1056,7 +1395,33 @@ fn footnote(mut e: El) -> El {
 /// The part of a note a link like `#Heading` or `#^block` means.
 pub fn section(nodes: &[Node], anchor: &str) -> Option<Vec<Node>> {
     let id = if anchor.starts_with('^') { anchor.to_string() } else { slug(anchor.rsplit('#').next().unwrap_or(anchor)) };
-    let at = nodes.iter().position(|n| n.el().is_some_and(|e| e.attr("id") == Some(&id)))?;
+    let Some(at) = nodes.iter().position(|n| n.el().is_some_and(|e| e.attr("id") == Some(&id) || heading_level(&e.tag).is_some() && e.attr("name") == Some(&id))) else {
+        return nodes.iter().filter_map(Node::el).find_map(|e| {
+            let mut found = section(&e.kids, anchor)?;
+            // An item keeps its number.
+            if let ("ol", [Node::El(li)]) = (e.tag.as_str(), found.as_slice())
+                && li.tag == "li"
+                && e.kids.iter().filter_map(Node::el).any(|k| k.tag == "li" && k.attr("id") == Some(&id))
+            {
+                let step = if e.attr("reversed").is_some() { -1 } else { 1 };
+                let items = e.kids.iter().filter_map(Node::el).filter(|k| k.tag == "li");
+                let mut n: i64 = e.attr("start").and_then(|v| v.parse().ok()).unwrap_or(if step < 0 { items.clone().count() as i64 } else { 1 });
+                for k in items {
+                    n = k.attr("value").and_then(|v| v.parse().ok()).unwrap_or(n);
+                    if k.attr("id") == Some(&id) {
+                        break;
+                    }
+                    n = n.saturating_add(step);
+                }
+                let mut ol = El { kids: Vec::new(), ..e.clone() };
+                ol.attrs.retain(|a| a.0 != "id" && a.0 != "start");
+                ol.set("start", n.to_string());
+                ol.kids = std::mem::take(&mut found);
+                found = vec![Node::El(ol)];
+            }
+            Some(found)
+        });
+    };
     let Some(level) = nodes[at].el().and_then(|e| heading_level(&e.tag)) else { return Some(vec![nodes[at].clone()]) };
     let len = nodes[at + 1..]
         .iter()
@@ -1095,6 +1460,32 @@ mod tests {
         let mut n = parse(s);
         squeeze(&mut n);
         show(&n)
+    }
+
+    #[test]
+    fn blocks_know_their_line() {
+        fn first(nodes: &[Node]) -> Vec<(String, usize)> {
+            nodes.iter().filter_map(Node::el).filter_map(|e| Some((e.tag.clone(), e.attr("x-src")?.parse().ok()?))).collect()
+        }
+        let t = "---\na: b\n---\n# One\n\ntext\nmore\n\n- x\n- y\n\n<div x-src=7>raw</div>\n\n---\n\n```\ncode\n```\n\n> q\n";
+        let got = first(&parse_page(t, true));
+        let want = [("h1", 3), ("p", 5), ("ul", 8), ("div", 11), ("hr", 13), ("pre", 15), ("blockquote", 19)];
+        assert_eq!(got, want.map(|(t, l)| (t.to_string(), l)));
+        assert!(first(&parse(t)).is_empty());
+        // Apart from that both are the same.
+        fn clear(nodes: &mut [Node]) {
+            for n in nodes {
+                if let Node::El(e) = n {
+                    e.attrs.retain(|(k, _)| k != "x-src");
+                    clear(&mut e.kids);
+                }
+            }
+        }
+        for t in [t, include_str!("../README.md"), "<p align=center>\n\n![a](b)\n\n</p>\n\n<table><tr><td>\n\n**x**\n\n</td></tr></table>\n\n<details>\n<summary>S</summary>\n\n- a\n\n</details>\n\ntext <b>x\n\ny</b>\n\n[^1]\n\n[^1]: note"] {
+            let mut marked = parse_page(t, true);
+            clear(&mut marked);
+            assert_eq!(show(&marked), show(&parse(t)));
+        }
     }
 
     #[test]
