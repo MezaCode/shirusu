@@ -48,6 +48,17 @@ pub struct Loaded {
     pub decode_errors: bool,
     pub stamp: Option<Stamp>,
     pub read_only: bool,
+    /// Of the bytes on disk, see `sum`.
+    pub sum: u64,
+}
+
+/// What `sum` begins with.
+pub const NO_BYTES: u64 = 0xcbf29ce484222325;
+
+/// Tells contents of a file apart. Always the same, unlike the hashes of the
+/// library, and it can go on where it stopped.
+pub fn sum(before: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(before, |n, b| (n ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// Identifies one state of a file on disk, to notice changes made elsewhere.
@@ -61,8 +72,34 @@ pub struct Stamp {
 impl Stamp {
     fn of(m: &std::fs::Metadata) -> Stamp {
         use std::os::unix::fs::MetadataExt;
-        Stamp { mtime: m.modified().ok(), len: m.len(), ino: m.ino() }
+        // Times before 1970 cannot be written to the session file: they become
+        // ones in the far future, which are as good for noticing a change.
+        let mtime = m.modified().ok().map(|t| match SystemTime::UNIX_EPOCH.duration_since(t) {
+            Ok(before) if !before.is_zero() => SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 40) + before,
+            _ => t,
+        });
+        Stamp { mtime, len: m.len(), ino: m.ino() }
     }
+}
+
+impl Stamp {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// It is the same file, whatever is in it.
+    pub fn same_node(&self, o: &Stamp) -> bool {
+        self.ino == o.ino
+    }
+}
+
+/// The bytes from one place in a file to another.
+pub fn read_part(path: &Path, from: u64, to: u64) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(path)?;
+    let mut b = vec![0; (to - from) as usize];
+    f.read_exact_at(&mut b, from)?;
+    Ok(b)
 }
 
 /// The file's current stamp, or `None` when it does not exist (or cannot be reached).
@@ -89,7 +126,8 @@ pub fn read_regular(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, std::f
         return Err(too_big());
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
-    f.take(limit + 1).read_to_end(&mut bytes)?;
+    // What is added while reading belongs to the next time. (Files in /proc say 0.)
+    f.take(if meta.len() > 0 { meta.len() } else { limit + 1 }).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(too_big());
     }
@@ -128,7 +166,13 @@ pub fn decode(bytes: &[u8], forced: Option<&'static Encoding>) -> Loaded {
         decode_errors,
         stamp: None,
         read_only: false,
+        sum: sum(NO_BYTES, bytes),
     }
+}
+
+/// The encoding these bytes would be opened with.
+pub fn guess(bytes: &[u8]) -> &'static Encoding {
+    detect(bytes).0
 }
 
 /// Returns the encoding and the length of the BOM to skip.
@@ -139,6 +183,15 @@ fn detect(bytes: &[u8]) -> (&'static Encoding, usize) {
     if let Some(enc) = guess_utf16_without_bom(bytes) {
         return (enc, 0);
     }
+    // Japanese mail encoding: plain ASCII bytes, switched by escape codes.
+    let iso2022 = [&b"\x1b$B"[..], b"\x1b$@", b"\x1b(J", b"\x1b(I"];
+    if bytes.is_ascii() && bytes.contains(&0x1b) && iso2022.iter().any(|e| bytes.windows(3).any(|w| w == *e)) {
+        let enc = encoding_rs::ISO_2022_JP;
+        // Without other letters they are codes for something else.
+        if enc.decode_without_bom_handling_and_without_replacement(bytes).is_some_and(|t| !t.is_ascii()) {
+            return (enc, 0);
+        }
+    }
     if std::str::from_utf8(bytes).is_ok() {
         return (UTF_8, 0);
     }
@@ -146,15 +199,30 @@ fn detect(bytes: &[u8]) -> (&'static Encoding, usize) {
     // truncated file; check the bulk of it.
     if bytes.len() > 4 {
         if let Err(e) = std::str::from_utf8(bytes) {
-            if e.valid_up_to() + 4 >= bytes.len() && e.error_len().is_none() {
+            let (before, rest) = bytes.split_at(e.valid_up_to());
+            // A single byte and else only ASCII: an old file that ends in é, à
+            // or ß, unless it is one that hardly ends a word there (Â Ã Ä Å â ð).
+            let old = before.is_ascii() && rest.len() == 1 && !matches!(rest[0], 0xc2..=0xc5 | 0xe2 | 0xf0);
+            if e.valid_up_to() + 4 >= bytes.len() && e.error_len().is_none() && !old {
                 return (UTF_8, 0);
             }
         }
     }
     let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
-    let sample = &bytes[..bytes.len().min(4 * 1024 * 1024)];
-    det.feed(sample, sample.len() == bytes.len());
-    (det.guess(None, chardetng::Utf8Detection::Allow), 0)
+    // 4 MB are enough, but from where it stops being plain ASCII.
+    let plain = bytes.iter().position(|b| !b.is_ascii()).unwrap_or(0);
+    let from = if bytes.len() > 4 << 20 { plain.saturating_sub(1024) } else { 0 };
+    let sample = &bytes[from..bytes.len().min(from + (4 << 20))];
+    det.feed(sample, from + sample.len() == bytes.len());
+    let enc = det.guess(None, chardetng::Utf8Detection::Allow);
+    // It reads all of gb18030, but cannot write it.
+    if enc == encoding_rs::GBK && enc.encode(&enc.decode_without_bom_handling(bytes).0).2 {
+        let (t, bad) = encoding_rs::GB18030.decode_without_bom_handling(bytes);
+        if !bad && encoding_rs::GB18030.encode(&t).0 == bytes {
+            return (encoding_rs::GB18030, 0);
+        }
+    }
+    (enc, 0)
 }
 
 /// UTF-16 text without a BOM shows up as a NUL in every other byte.
@@ -240,12 +308,15 @@ pub enum SaveError {
     Io(std::io::Error),
     /// Characters that the chosen encoding cannot represent.
     Unmappable(&'static str),
+    /// Another program changed the file since the caller looked at it.
+    Changed,
 }
 
 impl std::fmt::Display for SaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SaveError::Io(e) => write!(f, "{e}"),
+            SaveError::Changed => write!(f, "another program changed it meanwhile"),
             SaveError::Unmappable(enc) => write!(
                 f,
                 "This file contains characters that {enc} cannot store. Convert it to UTF-8 first (Encoding menu)."
@@ -287,7 +358,12 @@ pub fn encode(text: &str, encoding: &'static Encoding, bom: bool, eol: Eol) -> R
     match result {
         encoding_rs::EncoderResult::InputEmpty => {
             buf.truncate(written);
-            Ok(buf)
+            // Some are quietly replaced by a relative: half-width kana, `¥`.
+            if encoding.is_single_byte() || encoding.decode_without_bom_handling(&buf).0 == text {
+                Ok(buf)
+            } else {
+                Err(SaveError::Unmappable(encoding.name()))
+            }
         }
         _ => Err(SaveError::Unmappable(encoding.name())),
     }
@@ -321,11 +397,18 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// rename it over the original, keeping the original's permissions. If
 /// anything goes wrong (a full disk, say) the original is left as it was.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<Option<Stamp>, SaveError> {
+    write_if(path, bytes, None)
+}
+
+/// The same, but only if the file is still as it was `seen` (`Some(None)`: not
+/// there). Asked right before it is replaced: writing a big file takes a while.
+pub fn write_if(path: &Path, bytes: &[u8], seen: Option<Option<Stamp>>) -> Result<Option<Stamp>, SaveError> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{MetadataExt, fchown};
-    let target: PathBuf = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = real_target(path);
     let dir = target.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let tmp = dir.join(format!(".shirusu-{}.tmp", random_name()));
+    let changed = || seen.is_some_and(|s| stamp(&target) != s);
     let meta = std::fs::metadata(&target).ok();
     if let Some(m) = &meta {
         if !m.is_file() {
@@ -335,12 +418,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<Option<Stamp>, SaveErro
             return Err(SaveError::Io(Error::new(ErrorKind::PermissionDenied, "the file is read-only")));
         }
     }
-    let mut f = match create_private(&tmp) {
+    // A new one gets the rights that are usual in its folder.
+    let made = if meta.is_some() { create_private(&tmp) } else { std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) };
+    let mut f = match made {
         Ok(f) => f,
         // The folder may not be writable even though the file is.
-        Err(e) if meta.is_some() && matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
-            write_in_place(&target, bytes).map_err(SaveError::Io)?;
-            return Ok(stamp(&target));
+        Err(e) if meta.is_some() && matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::Unsupported) => {
+            if changed() {
+                return Err(SaveError::Changed);
+            }
+            return write_in_place(&target, bytes).map(Some).map_err(SaveError::Io);
         }
         Err(e) => return Err(SaveError::Io(e)),
     };
@@ -353,27 +440,96 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<Option<Stamp>, SaveErro
             if m.nlink() > 1 || !owner_kept {
                 return Ok(false);
             }
-            f.set_permissions(m.permissions())?;
-            if !copy_acl(&target, &f) {
+            drop_acl(&f);
+            // Some network and phone folders refuse this.
+            if f.set_permissions(m.permissions()).is_err() && mine.mode() != m.mode() {
                 return Ok(false);
             }
-        } else {
-            f.set_permissions(new_file_permissions())?;
+            if !copy_acl(&target, &f) || !copy_attributes(&target, &f) {
+                return Ok(false);
+            }
         }
-        f.sync_all()?;
-        std::fs::rename(&tmp, &target)?;
-        Ok(true)
+        synced(f.sync_all())?;
+        if changed() {
+            return Ok(false);
+        }
+        match std::fs::rename(&tmp, &target) {
+            // Such as a file that is a mount point: it can only be written to.
+            Err(e) if meta.is_some() && matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EXDEV | libc::EPERM | libc::EACCES | libc::ENOTSUP)) => Ok(false),
+            r => r.map(|()| true),
+        }
     })();
     if !matches!(attempt, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
-    if !attempt.map_err(SaveError::Io)? {
-        write_in_place(&target, bytes).map_err(SaveError::Io)?;
-    }
+    // Of what was written here, not of what is there by now.
+    let stamp = if attempt.map_err(SaveError::Io)? {
+        f.metadata().ok().map(|m| Stamp::of(&m))
+    } else if changed() {
+        return Err(SaveError::Changed);
+    } else {
+        Some(write_in_place(&target, bytes).map_err(SaveError::Io)?)
+    };
     if let Ok(d) = std::fs::File::open(&dir) {
         let _ = d.sync_all();
     }
-    Ok(stamp(&target))
+    Ok(stamp)
+}
+
+/// Whether the user may change this file. One that is not there counts as writable.
+pub fn can_write(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return true };
+    // SAFETY: a string that ends with a zero.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, p.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0 {
+        return true;
+    }
+    !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS))
+}
+
+/// The file that is really written: links are followed, also one whose file
+/// does not exist yet.
+fn real_target(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        if let Ok(real) = std::fs::canonicalize(&p) {
+            return real;
+        }
+        let Ok(to) = std::fs::read_link(&p) else { break };
+        p = p.parent().map(|d| d.join(&to)).unwrap_or(to);
+    }
+    p
+}
+
+/// Give the new file the original's own attributes (tags, comments, where it
+/// was downloaded from) and security label.
+fn copy_attributes(from: &Path, to: &std::fs::File) -> bool {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let Ok(path) = std::ffi::CString::new(from.as_os_str().as_bytes()) else { return true };
+    let mut names = vec![0u8; 65536];
+    // SAFETY: a valid C string, and a buffer of the length given.
+    let n = unsafe { libc::listxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    if n <= 0 {
+        return true;
+    }
+    names.truncate(n as usize);
+    let mut value = vec![0u8; 65536];
+    for name in names.split_inclusive(|&b| b == 0) {
+        let label = name == b"security.selinux\0";
+        if !name.starts_with(b"user.") && !label {
+            continue;
+        }
+        let Ok(name) = std::ffi::CStr::from_bytes_with_nul(name) else { continue };
+        // SAFETY: as above.
+        let copied = unsafe {
+            let n = libc::getxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len());
+            n < 0 || libc::fsetxattr(to.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), n as usize, 0) == 0
+        };
+        if !copied && !label {
+            return false;
+        }
+    }
+    true
 }
 
 /// Give the new file the original's access control list, if it has one.
@@ -389,34 +545,34 @@ fn copy_acl(from: &Path, to: &std::fs::File) -> bool {
     }
 }
 
-/// Permissions a brand-new file gets under the user's umask.
-fn new_file_permissions() -> std::fs::Permissions {
-    use std::os::unix::fs::PermissionsExt;
-    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let umask = *UMASK.get_or_init(|| {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Umask:")).and_then(|v| u32::from_str_radix(v.trim(), 8).ok()))
-            .unwrap_or(0o077)
-    });
-    std::fs::Permissions::from_mode(0o666 & !umask)
+/// Rights that a new file gets from its folder.
+fn drop_acl(f: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a valid C string.
+    unsafe { libc::fremovexattr(f.as_raw_fd(), c"system.posix_acl_access".as_ptr()) };
 }
 
 /// Overwrite a file without replacing it, putting the old contents back if
 /// writing fails half-way.
-fn write_in_place(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_in_place(target: &Path, bytes: &[u8]) -> std::io::Result<Stamp> {
     use std::io::{Seek, SeekFrom};
     let (old, _) = read_regular(target, MAX_FILE)?;
     let mut f = std::fs::OpenOptions::new().write(true).open(target)?;
-    let mut put = |data: &[u8]| -> std::io::Result<()> {
+    let mut put = |data: &[u8]| -> std::io::Result<Stamp> {
         f.seek(SeekFrom::Start(0))?;
         f.write_all(data)?;
         f.set_len(data.len() as u64)?;
-        f.sync_all()
+        synced(f.sync_all())?;
+        f.metadata().map(|m| Stamp::of(&m))
     };
     put(bytes).inspect_err(|_| {
         let _ = put_back(target, &old);
     })
+}
+
+/// Not every file system can be told to write to the disk at once.
+fn synced(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.or_else(|e| if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)) { Ok(()) } else { Err(e) })
 }
 
 fn put_back(target: &Path, old: &[u8]) -> std::io::Result<()> {

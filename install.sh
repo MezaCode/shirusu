@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-cargo build --release
+# Always here, whatever cargo's own settings say.
+cargo build --release --target-dir target
 install -Dm755 target/release/shirusu "$HOME/.local/bin/shirusu"
 install -Dm644 packaging/shirusu.desktop "$HOME/.local/share/applications/shirusu.desktop"
 install -Dm644 packaging/shirusu.svg "$HOME/.local/share/icons/hicolor/scalable/apps/shirusu.svg"
